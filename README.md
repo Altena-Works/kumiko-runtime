@@ -16,7 +16,8 @@
   <a href="#formal-verification">Lean 4 Proofs</a> &nbsp;&middot;&nbsp;
   <a href="#quick-start">Quick Start</a> &nbsp;&middot;&nbsp;
   <a href="#repository-layout">Layout</a> &nbsp;&middot;&nbsp;
-  <a href="#brand-assets">Brand Assets</a>
+  <a href="#brand-assets">Brand Assets</a> &nbsp;&middot;&nbsp;
+  <a href="#license">License</a>
   <br><br>
 </div>
 
@@ -228,7 +229,9 @@ kumiko-runtime/
 │   ├── bench_krt_v2.py             # End-to-end throughput & parity benchmark
 │   ├── profile_krt_v2_kernels.py   # Per-kernel micro-profiler (latency, GB/s, TOPS)
 │   └── generate_figures.py         # CPU-only vector SVG + 2x PNG diagram generator
-└── pyproject.toml
+├── LICENSE                         # MIT + NO CLAUDE License (MITNC-1.0)
+├── NOTICE                          # Third-party model, SDK & ecosystem notices
+└── pyproject.toml                  # Python package metadata (LicenseRef-MITNC-1.0)
 ```
 
 ---
@@ -282,6 +285,16 @@ Official Kumiko Runtime vector logos are bundled under [`docs/assets/logo/`](doc
 
 ---
 
+## License
+
+**MIT + NO CLAUDE License (`MITNC-1.0`)** — `SPDX-License-Identifier: LicenseRef-MITNC-1.0` (source-available, not OSI Open Source).
+
+- Copyright (c) 2026 Altena Works. Full verbatim terms in [`LICENSE`](LICENSE); third-party model, SDK, and ecosystem notices in [`NOTICE`](NOTICE).
+- Commercial use, modification, redistribution, and sublicensing are permitted free of charge for all non-Excluded parties; all rights (including text-and-data-mining rights under EU Directive 2019/790 Art. 4(3) and equivalent laws worldwide) are reserved against Excluded Parties as defined in Section 2 of [`LICENSE`](LICENSE).
+- Quantized checkpoints derived from third-party pretrained models preserve all upstream backbone licenses intact.
+
+---
+
 <div align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo/symbol/kumiko-symbol-small-dark.svg">
@@ -294,6 +307,7 @@ Official Kumiko Runtime vector logos are bundled under [`docs/assets/logo/`](doc
     <a href="docs/architecture_memory_rt_and_noesis.md">Memory / RT / Noesis Design</a> &nbsp;&middot;&nbsp;
     <a href="docs/architecture_v2.md">Architecture v2</a> &nbsp;&middot;&nbsp;
     <a href="docs/architecture_v1.md">Architecture v1</a> &nbsp;&middot;&nbsp;
-    <a href="formal/PclqRtInvariants.lean">Lean 4 Formal Proofs (15)</a>
+    <a href="formal/PclqRtInvariants.lean">Lean 4 Formal Proofs (15)</a> &nbsp;&middot;&nbsp;
+    <a href="LICENSE">License (MITNC-1.0)</a>
   </sub>
 </div>

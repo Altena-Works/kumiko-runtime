@@ -7,6 +7,9 @@ name = "kumiko-runtime"
 version = "3.0.0"
 description = "Kumiko Runtime (krt) v3: Cross-GPU PCLQ inference runtime with Noesis-Halo Strict Total-O(1) memory, unified CUDA/OptiX spatial index, and Looped/MoE topology support"
 readme = "README.md"
+license = "LicenseRef-MITNC-1.0"
+license-files = ["LICENSE", "NOTICE"]
+authors = [{ name = "Altena Works" }]
 requires-python = ">=3.10"
 dependencies = [
     "numpy>=1.24",
@@ -14,6 +17,10 @@ dependencies = [
     "transformers>=4.48",
     "safetensors>=0.4",
 ]
+
+[project.urls]
+Homepage = "https://github.com/Altena-Works/kumiko-runtime"
+Repository = "https://github.com/Altena-Works/kumiko-runtime"
 
 [project.scripts]
 krt-serve = "krt.serve_pclq_openai:main"
