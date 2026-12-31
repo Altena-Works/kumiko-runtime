@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kumiko-runtime"
-version = "2.0.0"
-description = "Kumiko Runtime (krt) v2: Cross-GPU hardware-adaptive on-the-fly inference runtime for Polar-Coded Lattice Quantization (N=16,384)"
+version = "3.0.0"
+description = "Kumiko Runtime (krt) v3: Cross-GPU PCLQ inference runtime with Noesis-Halo Strict Total-O(1) memory, unified CUDA/OptiX spatial index, and Looped/MoE topology support"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [

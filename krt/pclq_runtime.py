@@ -21,6 +21,7 @@ from __future__ import annotations
 import ctypes
 import gc
 import math
+import os
 import sys
 import time
 from pathlib import Path
@@ -54,6 +55,13 @@ try:
         save_cached_tuning,
     )
     from .krt_kv_cache import PagedKvCache
+    from .krt_noesis_halo import (
+        HaloWorkingDeskKvCache,
+        NoesisHaloBundleInfo,
+        NoesisHaloNativeEngine,
+        NoesisHaloV3LatticeBridge,
+        detect_noesis_halo_bundle,
+    )
     from .krt_speculative import (
         NgramPromptDrafter,
         SpecDrafter,
@@ -86,6 +94,13 @@ except ImportError:
         save_cached_tuning,
     )
     from krt_kv_cache import PagedKvCache
+    from krt_noesis_halo import (
+        HaloWorkingDeskKvCache,
+        NoesisHaloBundleInfo,
+        NoesisHaloNativeEngine,
+        NoesisHaloV3LatticeBridge,
+        detect_noesis_halo_bundle,
+    )
     from krt_speculative import (
         NgramPromptDrafter,
         SpecDrafter,
@@ -614,11 +629,362 @@ class PclqQuantLMHead(nn.Module):
 PclqInt8LMHead = PclqQuantLMHead
 
 
+class HaloSession:
+    """
+    Strict Total-O(1) Noesis-Halo v2 / v3 session bound to a `KumikoRuntime` instance.
+
+    Coordinates:
+      - Fixed O(1) GPU Working Desk (`HaloWorkingDeskKvCache`: Global Halo + SWA Circular Ring)
+      - Native C++17 `NoesisHaloNativeEngine` (v2 or v3 with Antipodal Quadrature + Tier-XL)
+      - Optional v3 `EpistemicCrystalLattice` + `ChronoGrounder` (`NoesisHaloV3LatticeBridge`)
+      - Zero-copy 70%-depth hidden tap & last-global query tap for TBCR turn routing
+      - 100% CUDA-Graph-safe circular ring decode (0 recaptures across infinite wrap-around)
+    """
+
+    def __init__(
+        self,
+        rt: "KumikoRuntime",
+        *,
+        halo_version: str = "v3",
+        window_size: int = 1024,
+        sink_size: int = 4,
+        system_prefix_slots: int = 0,
+        recall_slots: int = 512,
+        config_overrides: dict[str, Any] | None = None,
+        lib_path: str | Path | None = None,
+        gist_safetensors_path: str | Path | None = None,
+        enable_v3_lattice: bool | str = "auto",
+        epistemic_lattice_config: dict[str, Any] | None = None,
+        enable_tier4_index: bool = False,
+    ):
+        self.rt = rt
+        tc = rt.text_cfg
+        self.hidden_size = int(tc.hidden_size)
+        self.n_kv_heads = int(tc.num_key_value_heads)
+        self.head_dim = int(tc.head_dim)
+        self.global_layer_indices = list(rt.global_layer_indices)
+        self.n_global_layers = len(self.global_layer_indices)
+        self.halo_version = "v3" if str(halo_version).lower() in ("v3", "3", "noesis_halo_v3") else "v2"
+
+        self.desk = HaloWorkingDeskKvCache(
+            n_layers=int(tc.num_hidden_layers),
+            global_layer_indices=self.global_layer_indices,
+            n_kv_heads=self.n_kv_heads,
+            head_dim=self.head_dim,
+            dev=rt.dev,
+            kv_dtype=rt.kv_dtype,
+            sink_size=int(sink_size),
+            system_prefix_slots=int(system_prefix_slots),
+            recall_slots=int(recall_slots),
+            window_size=int(window_size),
+            sliding_window=int(rt.sliding_window),
+            max_prefill_chunk=int(rt.max_prefill_chunk),
+        )
+
+        # Build RoPE inv_freq for global layers if they use RoPE (None for NoPE global layers like Muse-Glimmer)
+        global_thetas = [float(tc.layer_rope_theta[li] or 0.0) for li in self.global_layer_indices]
+        rope_theta_g = next((t for t in global_thetas if t > 0.0), 0.0)
+        if rope_theta_g > 0.0:
+            inv_freq = (rope_theta_g ** (-np.arange(0, self.head_dim, 2, dtype=np.float32) / self.head_dim)).astype(np.float32)
+            rotary_dim = self.head_dim
+        else:
+            inv_freq = None
+            rotary_dim = 0
+
+        ov = dict(config_overrides or {})
+        ov.setdefault("window_size", self.desk.window_size)
+        ov.setdefault("sink_size", int(sink_size))
+        ov.setdefault("system_prefix_slots", int(system_prefix_slots))
+        ov.setdefault("recall_slots", self.desk.recall_slots)
+        if rope_theta_g <= 0.0:
+            ov.setdefault("rephase_recall_beyond", 0)
+
+        self.halo = NoesisHaloNativeEngine(
+            n_global_layers=self.n_global_layers,
+            n_kv_heads=self.n_kv_heads,
+            head_dim=self.head_dim,
+            hidden_size=self.hidden_size,
+            inv_freq=inv_freq,
+            rotary_dim=rotary_dim,
+            config_overrides=ov,
+            lib_path=lib_path,
+            halo_version=self.halo_version,
+            gist_safetensors_path=gist_safetensors_path,
+            rope_freq_base=rope_theta_g if rope_theta_g > 0.0 else None,
+        )
+
+        # Optional Noesis-Halo v3 Pillar 2/3 EpistemicCrystalLattice + ChronoGrounder
+        want_lattice = (enable_v3_lattice is True) or (enable_v3_lattice == "auto" and self.halo_version == "v3")
+        self.lattice: NoesisHaloV3LatticeBridge | None = None
+        if want_lattice:
+            lat_cfg = dict(epistemic_lattice_config or {})
+            preset = str(lat_cfg.pop("preset", "compact"))
+            d_emb = int(lat_cfg.pop("d_emb", self.halo.get_metrics().get("gist_d_vec", 0) or 256))
+            br = NoesisHaloV3LatticeBridge(self.halo, preset=preset, d_emb=d_emb, config_overrides=lat_cfg)
+            if br.available:
+                self.lattice = br
+
+        # Optional GPU Tier-4 FilteredAnnIndex sidecar
+        self.tier4_index = None
+        if enable_tier4_index:
+            try:
+                from .krt_spatial_index import FilteredAnnIndex
+            except ImportError:
+                from krt_spatial_index import FilteredAnnIndex
+            d_t4 = int(self.halo.get_metrics().get("gist_d_vec", 0) or min(self.hidden_size, 256))
+            self.tier4_index = FilteredAnnIndex(dim=d_t4, dev=rt.dev)
+
+        # Strict O(1) host ring buffer for 70%-depth hidden states & token metadata
+        self._ring_tok_ids = np.zeros((self.desk.window_size,), dtype=np.int32)
+        self._ring_pos = np.full((self.desk.window_size,), -1, dtype=np.int64)
+        self._ring_hidden = np.zeros((self.desk.window_size, self.hidden_size), dtype=np.float32)
+
+        self.cur_pos = 0
+        self.last_tap_hidden_f32: np.ndarray | None = None
+        self.last_tap_query_q_f32: np.ndarray | None = None
+
+        # Bind desk to C++ Layer Engine & fetch zero-copy tap device pointers
+        self._tap_h_ptr = ctypes.c_void_p(0)
+        self._tap_q_ptr = ctypes.c_void_p(0)
+        self.rt.bind_halo_desk(self.desk)
+        self.rt.lib.krt_engine_get_tap_ptrs(
+            self.rt._engine_handle, ctypes.byref(self._tap_h_ptr), ctypes.byref(self._tap_q_ptr)
+        )
+
+    def _read_dev_bf16_as_f32(self, dev_ptr: int, shape: tuple[int, ...]) -> np.ndarray:
+        """Read a BF16 device buffer at `dev_ptr` directly into a CPU FP32 numpy array."""
+        nbytes = int(np.prod(shape)) * 2
+        if not dev_ptr or nbytes <= 0:
+            return np.zeros(shape, dtype=np.float32)
+        arr_u16 = np.empty(shape, dtype=np.uint16)
+        torch.cuda.synchronize(self.rt.dev)
+        # Copy device memory -> host uint16 buffer via CUDA Driver API (cuMemcpyDtoH) or torch CUDA tensor wrap
+        t_host = torch.from_numpy(arr_u16).view(torch.bfloat16)
+        self._memcpy_d2h(dev_ptr, arr_u16.ctypes.data, nbytes)
+        return t_host.float().numpy()
+
+    def _read_dev_f32(self, dev_ptr: int, shape: tuple[int, ...]) -> np.ndarray:
+        nbytes = int(np.prod(shape)) * 4
+        if not dev_ptr or nbytes <= 0:
+            return np.zeros(shape, dtype=np.float32)
+        arr = np.empty(shape, dtype=np.float32)
+        torch.cuda.synchronize(self.rt.dev)
+        self._memcpy_d2h(dev_ptr, arr.ctypes.data, nbytes)
+        return arr
+
+    def _memcpy_d2h(self, src_dev_ptr: int, dst_host_ptr: int, nbytes: int) -> None:
+        if not hasattr(self, "_cu_memcpy_dtoh"):
+            drv = ctypes.CDLL("nvcuda.dll" if os.name == "nt" else "libcuda.so.1")
+            fn = drv.cuMemcpyDtoH_v2
+            fn.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_size_t]
+            fn.restype = ctypes.c_int
+            self._cu_memcpy_dtoh = fn
+        rc = self._cu_memcpy_dtoh(ctypes.c_void_p(dst_host_ptr), ctypes.c_uint64(src_dev_ptr), ctypes.c_size_t(nbytes))
+        if rc != 0:
+            raise RuntimeError(f"cuMemcpyDtoH_v2 failed rc={rc}")
+
+    def reset(self) -> None:
+        self.desk.reset()
+        self.halo.reset()
+        if self.lattice is not None:
+            self.lattice.reset()
+        self._ring_pos.fill(-1)
+        self.cur_pos = 0
+        self.last_tap_hidden_f32 = None
+        self.last_tap_query_q_f32 = None
+
+    def _evict_ring_indices(self, ring_indices: list[int]) -> None:
+        """Extract GPU KV for occupied `ring_indices` (in chronological order) and ingest into Noesis-Halo."""
+        occ = [ri for ri in ring_indices if self._ring_pos[ri] >= 0]
+        if not occ:
+            return
+        # Sort by original monotonic position to guarantee exact causal ingestion order
+        occ.sort(key=lambda ri: int(self._ring_pos[ri]))
+        # Split into contiguous monotonic runs
+        runs: list[list[int]] = []
+        cur_run: list[int] = [occ[0]]
+        for ri in occ[1:]:
+            if int(self._ring_pos[ri]) == int(self._ring_pos[cur_run[-1]]) + 1:
+                cur_run.append(ri)
+            else:
+                runs.append(cur_run)
+                cur_run = [ri]
+        runs.append(cur_run)
+
+        for run in runs:
+            slots = [self.desk.window_base + ri for ri in run]
+            k_ev, v_ev = self.desk.extract_slots_f32(slots)
+            h_ev = self._ring_hidden[run]
+            toks_ev = self._ring_tok_ids[run]
+            start_pos = int(self._ring_pos[run[0]])
+            txt = None
+            if getattr(self.rt, "tok", None) is not None:
+                try:
+                    txt = self.rt.tok.decode(toks_ev.tolist(), skip_special_tokens=True)
+                except Exception:
+                    txt = None
+            self.halo.ingest_evicted_ex(k_ev, v_ev, h_ev, toks_ev, start_pos=start_pos, utf8_text=txt)
+            self._ring_pos[run] = -1
+
+    @torch.no_grad()
+    def prefill_tokens(self, token_ids: list[int], out_logits: torch.Tensor) -> torch.Tensor:
+        """Stream arbitrarily long `token_ids` into strict O(1) GPU Working Desk + Host Pyramid."""
+        idx = 0
+        total = len(token_ids)
+        stream = torch.cuda.current_stream(self.rt.dev).cuda_stream
+        wb = self.desk.window_base
+        ws = self.desk.window_size
+        sl = self.desk.sink_len
+
+        while idx < total:
+            p0 = self.cur_pos
+            rem = total - idx
+            if p0 < sl:
+                m = min(rem, sl - p0, self.rt.max_prefill_chunk)
+                sub_ids = token_ids[idx : idx + m]
+                emb = torch.empty((m, self.hidden_size), device=self.rt.dev, dtype=torch.bfloat16)
+                self.rt.fetch_embed_async(sub_ids, emb)
+                pos_ids = torch.arange(p0, p0 + m, device=self.rt.dev, dtype=torch.int32)
+                kv_slots = pos_ids
+                self.desk.slot_log_mult[p0 : p0 + m] = 0.0
+                self.rt.lib.krt_engine_forward_batch_v3(
+                    self.rt._engine_handle, emb.data_ptr(), m,
+                    self.desk.kv.block_table.data_ptr(), pos_ids.data_ptr(), kv_slots.data_ptr(), 0,
+                    p0, p0, p0 + m, wb, ws, -1, out_logits.data_ptr(), 1, stream,
+                )
+                h_chunk = self._read_dev_bf16_as_f32(self._tap_h_ptr.value, (m, self.hidden_size))
+                q_chunk = self._read_dev_f32(self._tap_q_ptr.value, (m, self.n_kv_heads, self.head_dim))
+                self.last_tap_hidden_f32 = h_chunk.mean(axis=0)
+                self.last_tap_query_q_f32 = q_chunk[-1]
+            else:
+                r0 = (p0 - sl) % ws
+                m = min(rem, self.rt.max_prefill_chunk, ws)
+                ring_indices = [(r0 + i) % ws for i in range(m)]
+                # Evict occupied slots BEFORE overwriting!
+                self._evict_ring_indices(ring_indices)
+
+                sub_ids = token_ids[idx : idx + m]
+                emb = torch.empty((m, self.hidden_size), device=self.rt.dev, dtype=torch.bfloat16)
+                self.rt.fetch_embed_async(sub_ids, emb)
+                pos_ids = torch.arange(p0, p0 + m, device=self.rt.dev, dtype=torch.int32)
+                kv_slots_list = [wb + ri for ri in ring_indices]
+                kv_slots = torch.tensor(kv_slots_list, device=self.rt.dev, dtype=torch.int32)
+                self.desk.slot_log_mult[kv_slots] = 0.0
+                self.desk.window_filled = min(ws, self.desk.window_filled + m)
+                desk_len = wb + self.desk.window_filled
+
+                self.rt.lib.krt_engine_forward_batch_v3(
+                    self.rt._engine_handle, emb.data_ptr(), m,
+                    self.desk.kv.block_table.data_ptr(), pos_ids.data_ptr(), kv_slots.data_ptr(), 0,
+                    p0, p0, desk_len, wb, ws, r0, out_logits.data_ptr(), 1, stream,
+                )
+                h_chunk = self._read_dev_bf16_as_f32(self._tap_h_ptr.value, (m, self.hidden_size))
+                q_chunk = self._read_dev_f32(self._tap_q_ptr.value, (m, self.n_kv_heads, self.head_dim))
+                for i, ri in enumerate(ring_indices):
+                    self._ring_tok_ids[ri] = int(sub_ids[i])
+                    self._ring_pos[ri] = p0 + i
+                    self._ring_hidden[ri] = h_chunk[i]
+                self.last_tap_hidden_f32 = h_chunk.mean(axis=0)
+                self.last_tap_query_q_f32 = q_chunk[-1]
+
+            self.cur_pos += m
+            self.desk.total_tokens_seen = self.cur_pos
+            idx += m
+        return out_logits
+
+    @torch.no_grad()
+    def route_and_inject_recall(
+        self,
+        query_tokens: list[int],
+        *,
+        query_text: str = "",
+        commit_turn_state: bool = True,
+    ) -> dict[str, Any]:
+        """Run O(1) TBCR turn routing and inject selected recall blocks into Tier-0 Recall Bank."""
+        m = self.halo.get_metrics()
+        if m["committed_evicted_tokens"] <= 0:
+            # INV-2: 0-bit short-context bypass when no eviction has occurred
+            empty_kv = np.zeros((self.n_global_layers, self.n_kv_heads, 0, self.head_dim), dtype=np.float32)
+            self.desk.inject_recall_from_halo(empty_kv, empty_kv, np.zeros((0,), dtype=np.float32))
+            return {"regime": "CSR", "abstained": True, "n_blocks": 0, "recalled_slots": 0, "reason": "short_context"}
+
+        qt = np.asarray(query_tokens[-256:], dtype=np.int32)
+        route = self.halo.route_turn(
+            qt,
+            t0=self.cur_pos,
+            query_text=query_text or None,
+            query_hidden=self.last_tap_hidden_f32,
+            query_q=self.last_tap_query_q_f32,
+            commit_turn_state=commit_turn_state,
+        )
+        if not route["abstained"] and route["n_blocks"] > 0:
+            k_rec, v_rec, log_m, n_got = self.halo.gather_blocks_all_layers(
+                route["blocks"], t0=self.cur_pos, max_slots=self.desk.recall_slots
+            )
+            n_inj = self.desk.inject_recall_from_halo(k_rec, v_rec, log_m)
+        else:
+            empty_kv = np.zeros((self.n_global_layers, self.n_kv_heads, 0, self.head_dim), dtype=np.float32)
+            n_inj = self.desk.inject_recall_from_halo(empty_kv, empty_kv, np.zeros((0,), dtype=np.float32))
+        route["recalled_slots"] = int(n_inj)
+        return route
+
+    @torch.no_grad()
+    def prepare_decode_step(self) -> tuple[int, int]:
+        """Prepare ring slot (batch-evicting a 16-token page before overwrite) and update async GPU meta."""
+        pos = self.cur_pos
+        write_slot, evicted_slot = self.desk.allocate_write_slot(pos)
+        if evicted_slot is not None:
+            ri = write_slot - self.desk.window_base
+            if self._ring_pos[ri] >= 0:
+                # Batch-evict up to 16 consecutive ring slots once per page (16x fewer syncs!)
+                page_end = min(self.desk.window_size, ri + 16)
+                ev_ris = [r for r in range(ri, page_end) if self._ring_pos[r] >= 0]
+                self._evict_ring_indices(ev_ris)
+        self.desk.set_step_meta_async(pos, write_slot)
+        return pos, write_slot
+
+    def commit_decode_step(self, token_id: int, pos: int, write_slot: int) -> None:
+        """Record newly decoded token metadata & 70%-depth hidden tap into the O(1) host ring."""
+        if pos >= self.desk.sink_len:
+            ri = write_slot - self.desk.window_base
+            self._ring_tok_ids[ri] = int(token_id)
+            self._ring_pos[ri] = pos
+            h_1 = self._read_dev_bf16_as_f32(self._tap_h_ptr.value, (1, self.hidden_size))
+            self._ring_hidden[ri] = h_1[0]
+            self.desk.window_filled = min(self.desk.window_size, self.desk.window_filled + 1)
+        self.cur_pos = pos + 1
+        self.desk.total_tokens_seen = self.cur_pos
+
+    def revoke(self, entity_utf8: str) -> dict[str, int]:
+        n_core = self.halo.revoke(entity_utf8)
+        n_lat = self.lattice.revoke(entity_utf8) if self.lattice is not None else 0
+        return {"core_revoked_blocks": n_core, "lattice_revoked_crystals": n_lat}
+
+    def get_metrics(self) -> dict[str, Any]:
+        m = self.halo.get_metrics()
+        m["desk_vram_bytes"] = self.desk.vram_bytes()
+        m["desk_cap_slots"] = self.desk.desk_cap
+        m["swa_ring_cap_slots"] = self.desk.swa_ring_cap
+        m["cur_pos"] = self.cur_pos
+        m["active_recall_slots"] = self.desk.active_recall_len
+        m["gist_loaded"] = self.halo.gist_loaded
+        m["gist_path"] = self.halo.gist_path
+        m["v3_lattice_active"] = bool(self.lattice is not None and self.lattice.available)
+        if self.lattice is not None and self.lattice.available:
+            m["v3_lattice_host_bytes"] = self.lattice.memory_bytes()
+        return m
+
+    def close(self) -> None:
+        if getattr(self, "halo", None) is not None:
+            self.halo.close()
+
+
 class KumikoRuntime:
     """
-    Kumiko Runtime (`krt`) v2 — Single-GPU Hardware-Adaptive Pure C++/CUDA Inference Runtime.
-    Uses Option 1 Full O(T) Paged KV (`fp8`/`int8`/`q4`/`bf16`), Pure C++ Layer Engine (zero
-    PyTorch ops in decode/verify/prefill), Persisting L2, and optional N-gram Speculative Decoding.
+    Kumiko Runtime (`krt`) v3 — Single-GPU Hardware-Adaptive Pure C++/CUDA Inference Runtime.
+    Defaults to pure standalone PCLQ (Option 1 Full O(T) Paged KV, zero Noesis-Halo dependency),
+    while seamlessly supporting `PCLQ x Noesis-Halo` models (v2 & v3 Strict Total-O(1) memory)
+    via automatic bundle detection or explicit `memory_mode="noesis_halo_v2"|"noesis_halo_v3"`.
     """
 
     def __init__(
@@ -636,6 +1002,12 @@ class KumikoRuntime:
         sparse_kv_topk_pages: int = 0,
         max_prefill_chunk: int = 512,
         autotune: bool = True,
+        memory_mode: str = "auto",
+        noesis_halo_lib: Path | str | None = None,
+        noesis_halo_gist_path: Path | str | None = None,
+        noesis_halo_config: dict[str, Any] | None = None,
+        enable_v3_lattice: bool | str = "auto",
+        enable_tier4_index: bool = False,
     ):
         t0 = time.time()
         self.model_dir = Path(model_dir)
@@ -647,12 +1019,57 @@ class KumikoRuntime:
         self.enable_multisym_lut = enable_multisym_lut
         self.sparse_kv_topk_pages = int(sparse_kv_topk_pages)
         self.max_prefill_chunk = int(max_prefill_chunk)
+        self.noesis_halo_lib = noesis_halo_lib
+        self.noesis_halo_config = dict(noesis_halo_config or {})
+        self.enable_v3_lattice = enable_v3_lattice
+        self.enable_tier4_index = bool(enable_tier4_index)
+
+        # Auto-detect whether this is a standalone PCLQ model or a PCLQ x Noesis-Halo bundle
+        self.halo_bundle: NoesisHaloBundleInfo | None = detect_noesis_halo_bundle(self.model_dir, self.base_bf16_dir)
+        mm = str(memory_mode or "auto").lower()
+        if mm == "full":
+            self.memory_mode = "full"
+            self.halo_version: str | None = None
+        elif mm == "auto":
+            if self.halo_bundle is not None:
+                self.halo_version = self.halo_bundle.version
+                self.memory_mode = f"noesis_halo_{self.halo_version}"
+            else:
+                self.memory_mode = "full"
+                self.halo_version = None
+        elif mm in ("noesis_halo", "noesis_halo_v2", "noesis_halo_v3", "halo", "halo_v2", "halo_v3"):
+            if mm in ("noesis_halo", "halo"):
+                self.halo_version = self.halo_bundle.version if self.halo_bundle is not None else "v3"
+            elif mm.endswith("v2"):
+                self.halo_version = "v2"
+            else:
+                self.halo_version = "v3"
+            self.memory_mode = f"noesis_halo_{self.halo_version}"
+        else:
+            raise ValueError(f"Unsupported memory_mode={memory_mode!r}; use auto|full|noesis_halo|noesis_halo_v2|noesis_halo_v3")
+
+        self.noesis_halo_gist_path: Path | None = (
+            Path(noesis_halo_gist_path)
+            if noesis_halo_gist_path is not None
+            else (self.halo_bundle.gist_safetensors_path if self.halo_bundle is not None else None)
+        )
 
         self.cfg = MuseGlimmerConfig.from_pretrained(str(base_bf16_dir))
         self.text_cfg = self.cfg.text_config
         self.tok = AutoTokenizer.from_pretrained(str(base_bf16_dir), trust_remote_code=False)
         self.eos_ids = {200001, 200008}
         self.sliding_window = int(self.text_cfg.sliding_window)
+        self.global_layer_indices = [
+            li for li in range(int(self.text_cfg.num_hidden_layers))
+            if self.text_cfg.layer_types[li] != "sliding_attention"
+        ]
+        if not self.global_layer_indices:
+            self.global_layer_indices = list(range(int(self.text_cfg.num_hidden_layers)))
+        self.tap_layer_idx = min(
+            int(self.text_cfg.num_hidden_layers) - 1,
+            max(0, int(round(0.70 * (int(self.text_cfg.num_hidden_layers) - 1)))),
+        )
+        self.last_global_layer_idx = self.global_layer_indices[-1]
 
         self.lib = load_krt_cuda_lib()
         self.profile = probe_device_profile(dev.index or 0)
@@ -777,10 +1194,11 @@ class KumikoRuntime:
         self.load_s = round(time.time() - t0, 2)
         self.vram_gb = round(torch.cuda.memory_allocated(dev) / (1024**3), 3)
         print(
-            f"[krt v2] Loaded {self.model_dir.name} ({self.rate:.2f}b) on {self.profile['gpu_name']} "
+            f"[krt v3] Loaded {self.model_dir.name} ({self.rate:.2f}b) on {self.profile['gpu_name']} "
             f"(sm_{self.profile['cc']}, {self.profile['num_sms']} SMs, L2={self.profile['l2_bytes']//(1024**2)} MiB) "
-            f"in {self.load_s:.1f}s | VRAM={self.vram_gb:.2f} GB | kv={self.kv_dtype} lm={self.lm_head_dtype} "
-            f"lut={LUT_ID_TO_NAME.get(self.lut_mode, self.lut_mode)} multisym={self.enable_multisym_lut}",
+            f"in {self.load_s:.1f}s | VRAM={self.vram_gb:.2f} GB | mem={self.memory_mode} kv={self.kv_dtype} "
+            f"lm={self.lm_head_dtype} lut={LUT_ID_TO_NAME.get(self.lut_mode, self.lut_mode)} "
+            f"multisym={self.enable_multisym_lut}",
             flush=True,
         )
 
@@ -870,6 +1288,12 @@ class KumikoRuntime:
             ld.has_qk_norm = 1
             rc = self.lib.krt_engine_set_layer(self._engine_handle, li, ctypes.byref(ld))
             assert rc == 0, f"krt_engine_set_layer({li}) failed rc={rc}"
+            if hasattr(self.lib, "krt_engine_set_layer_v3_meta"):
+                self.lib.krt_engine_set_layer_v3_meta(self._engine_handle, li, 0, -1)
+        if hasattr(self.lib, "krt_engine_set_swa_ring_cap"):
+            self.lib.krt_engine_set_swa_ring_cap(self._engine_handle, 0)
+        if hasattr(self.lib, "krt_engine_set_v3_taps"):
+            self.lib.krt_engine_set_v3_taps(self._engine_handle, -1, -1)
 
         # Pin active scratch / first KV layer in Persisting L2 when supported
         if self.profile["max_persisting_l2"] > 0:
@@ -878,6 +1302,68 @@ class KumikoRuntime:
                 stream, kv_cache.k_pools[0].data_ptr(),
                 min(kv_cache.vram_bytes(), self.profile["max_persisting_l2"]), 1.0,
             )
+
+    def bind_halo_desk(self, desk: HaloWorkingDeskKvCache) -> None:
+        """Bind a Strict O(1) `HaloWorkingDeskKvCache` (Global Halo + SWA Ring) onto the C++ Layer Engine."""
+        tc = self.text_cfg
+        for li in range(tc.num_hidden_layers):
+            ld = KrtLayerDescC()
+            for pi in range(8):
+                ld.projs[pi] = self.layer_projs[li][pi].to_c_desc()
+            nm = self.layer_norms[li]
+            ld.input_ln_w = nm["input_layernorm"].data_ptr()
+            ld.post_attn_ln_w = nm["post_attention_layernorm"].data_ptr()
+            ld.pre_ffn_ln_w = nm["pre_feedforward_layernorm"].data_ptr()
+            ld.post_ffn_ln_w = nm["post_feedforward_layernorm"].data_ptr()
+            ld.kv = desk.make_layer_desc(li)
+            rope_t = tc.layer_rope_theta[li]
+            ld.rope_theta = float(rope_t) if rope_t else 0.0
+            is_swa = tc.layer_types[li] == "sliding_attention"
+            ld.sliding_window = self.sliding_window if is_swa else 0
+            ld.has_attn_gate = 1
+            ld.has_qk_norm = 1
+            rc = self.lib.krt_engine_set_layer(self._engine_handle, li, ctypes.byref(ld))
+            assert rc == 0, f"krt_engine_set_layer({li}) failed rc={rc}"
+            kv_mode = 2 if is_swa else 1  # 1=NOESIS_HALO_O1, 2=SWA_RING_O1
+            rc_m = self.lib.krt_engine_set_layer_v3_meta(self._engine_handle, li, kv_mode, -1)
+            assert rc_m == 0, f"krt_engine_set_layer_v3_meta({li}) failed rc={rc_m}"
+        rc_s = self.lib.krt_engine_set_swa_ring_cap(self._engine_handle, int(desk.swa_ring_cap))
+        assert rc_s == 0
+        rc_t = self.lib.krt_engine_set_v3_taps(self._engine_handle, self.tap_layer_idx, self.last_global_layer_idx)
+        assert rc_t == 0
+
+    def create_halo_session(
+        self,
+        *,
+        halo_version: str | None = None,
+        window_size: int | None = None,
+        sink_size: int | None = None,
+        recall_slots: int | None = None,
+        config_overrides: dict[str, Any] | None = None,
+    ) -> HaloSession:
+        """Instantiate an optional Noesis-Halo v2/v3 Strict Total-O(1) session on this runtime."""
+        b_cfg = dict(self.halo_bundle.strict_o1_config) if self.halo_bundle is not None else {}
+        merged = {**b_cfg, **self.noesis_halo_config, **(config_overrides or {})}
+        ver = halo_version or self.halo_version or (self.halo_bundle.version if self.halo_bundle else "v3")
+        w_sz = int(window_size if window_size is not None else merged.get("window_size", 1024))
+        s_sz = int(sink_size if sink_size is not None else merged.get("sink_size", 4))
+        sp_sz = int(merged.get("system_prefix_slots", 0))
+        r_sz = int(recall_slots if recall_slots is not None else merged.get("recall_slots", 512))
+        ep_cfg = self.halo_bundle.epistemic_lattice_config if self.halo_bundle is not None else None
+        return HaloSession(
+            self,
+            halo_version=ver,
+            window_size=w_sz,
+            sink_size=s_sz,
+            system_prefix_slots=sp_sz,
+            recall_slots=r_sz,
+            config_overrides=merged,
+            lib_path=self.noesis_halo_lib,
+            gist_safetensors_path=self.noesis_halo_gist_path,
+            enable_v3_lattice=self.enable_v3_lattice,
+            epistemic_lattice_config=ep_cfg,
+            enable_tier4_index=self.enable_tier4_index,
+        )
 
     def create_kv_cache(self, max_seq: int) -> PagedKvCache:
         return PagedKvCache(
@@ -952,7 +1438,10 @@ class KumikoRuntime:
         drafter: SpecDrafter | None = None,
         max_draft: int = 5,
     ) -> tuple[list[int], dict[str, Any]]:
-        """Single-GPU Pure C++/CUDA prefill + CUDA-Graph M=1 (or Speculative R2) greedy generation."""
+        """Single-GPU Pure C++/CUDA generation in either Full O(T) (standalone PCLQ) or Noesis-Halo O(1) mode."""
+        if self.memory_mode != "full":
+            return self.generate_greedy_halo(prompt_ids, max_new_tokens=max_new_tokens)
+
         t_start = time.perf_counter()
         kv_cache = self.create_kv_cache(max_seq=max_seq)
         self.bind_kv_cache(kv_cache)
@@ -1047,7 +1536,103 @@ class KumikoRuntime:
             "kv_vram_mb": round(kv_cache.vram_bytes() / (1024**2), 1),
             "spec_steps": spec_steps,
             "spec_accepted": spec_accepted,
+            "memory_mode": "full",
         }
+
+    @torch.no_grad()
+    def generate_greedy_halo(
+        self,
+        prompt_ids: list[int],
+        max_new_tokens: int = 128,
+        query_text: str = "",
+    ) -> tuple[list[int], dict[str, Any]]:
+        """Strict Total-O(1) Noesis-Halo v2/v3 prefill + TBCR turn route + 0-recapture CUDA Graph decode."""
+        t_start = time.perf_counter()
+        session = self.create_halo_session()
+        try:
+            n_prompt = len(prompt_ids)
+            out_logits = torch.empty((self.text_cfg.vocab_size,), device=self.dev, dtype=torch.float32)
+
+            t_pf0 = time.perf_counter()
+            if n_prompt > 1:
+                session.prefill_tokens(prompt_ids[:-1], out_logits)
+                route_info = session.route_and_inject_recall(prompt_ids, query_text=query_text, commit_turn_state=True)
+                session.prefill_tokens(prompt_ids[-1:], out_logits)
+            else:
+                session.prefill_tokens(prompt_ids, out_logits)
+                route_info = session.route_and_inject_recall(prompt_ids, query_text=query_text, commit_turn_state=True)
+            torch.cuda.synchronize(self.dev)
+            dt_pf = time.perf_counter() - t_pf0
+
+            next_tok = int(out_logits.argmax().item())
+            gen = [next_tok]
+
+            emb_buf = torch.zeros((1, self.text_cfg.hidden_size), device=self.dev, dtype=torch.bfloat16)
+            out_tok_gpu = torch.zeros((1,), device=self.dev, dtype=torch.int32)
+
+            def _dec_step_v3():
+                st = torch.cuda.current_stream(self.dev).cuda_stream
+                self.lib.krt_engine_decode_step_v3(
+                    self._engine_handle, emb_buf.data_ptr(),
+                    session.desk.kv.block_table.data_ptr(),
+                    session.desk.kv.pos_gpu.data_ptr(),
+                    session.desk.kv.cur_len_gpu.data_ptr(),
+                    session.desk.kv_write_slot_gpu.data_ptr(),
+                    0, 0, 0, 0,
+                    out_logits.data_ptr(), out_tok_gpu.data_ptr(), st,
+                )
+
+            graph = None
+            if self.use_cuda_graph:
+                w_slot0, _ = session.desk.allocate_write_slot(session.cur_pos)
+                session.desk.set_step_meta_async(session.cur_pos, w_slot0)
+                self.fetch_embed_async(next_tok, emb_buf)
+                s = torch.cuda.Stream(device=self.dev)
+                s.wait_stream(torch.cuda.current_stream(self.dev))
+                with torch.cuda.stream(s):
+                    _dec_step_v3()
+                    _dec_step_v3()
+                torch.cuda.current_stream(self.dev).wait_stream(s)
+                torch.cuda.synchronize(self.dev)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    _dec_step_v3()
+                torch.cuda.synchronize(self.dev)
+
+            t_dec0 = time.perf_counter()
+            while len(gen) < max_new_tokens:
+                if next_tok in self.eos_ids:
+                    break
+                cur_in_tok = next_tok
+                self.fetch_embed_async(cur_in_tok, emb_buf)
+                pos, w_slot = session.prepare_decode_step()
+                if graph is not None:
+                    graph.replay()
+                else:
+                    _dec_step_v3()
+                session.commit_decode_step(cur_in_tok, pos, w_slot)
+                next_tok = int(out_tok_gpu.item())
+                gen.append(next_tok)
+
+            torch.cuda.synchronize(self.dev)
+            dt_dec = time.perf_counter() - t_dec0
+            return gen, {
+                "prompt_tokens": n_prompt,
+                "gen_tokens": len(gen),
+                "prefill_s": round(dt_pf, 4),
+                "prefill_tok_s": round(n_prompt / max(dt_pf, 1e-6), 1),
+                "decode_s": round(dt_dec, 4),
+                "decode_tok_s": round(max(len(gen) - 1, 1) / max(dt_dec, 1e-6), 2),
+                "total_s": round(time.perf_counter() - t_start, 4),
+                "kv_dtype": self.kv_dtype,
+                "kv_vram_mb": round(session.desk.vram_bytes() / (1024**2), 1),
+                "memory_mode": self.memory_mode,
+                "halo_version": session.halo_version,
+                "halo_route": route_info,
+                "halo_metrics": session.get_metrics(),
+            }
+        finally:
+            session.close()
 
     def close(self) -> None:
         if self._engine_handle is not None:

@@ -1,0 +1,23 @@
+LIBRARY noesis_halo
+EXPORTS
+    llama_noesis_halo_default_config
+    llama_noesis_halo_effective_sink_size
+    llama_noesis_halo_init
+    llama_noesis_halo_free
+    llama_noesis_halo_reset
+    llama_noesis_halo_reset_turn_state
+    llama_noesis_halo_set_rope_freq_base
+    llama_noesis_halo_rotate_k_f32
+    llama_noesis_halo_ingest_evicted_ex
+    llama_noesis_halo_ingest_evicted
+    llama_noesis_halo_route_turn
+    llama_noesis_halo_gather_blocks_kv_epoch
+    llama_noesis_halo_gather_blocks_kv
+    llama_noesis_halo_inject_log_mult_mask_f32
+    llama_noesis_halo_set_gist_encoder
+    llama_noesis_halo_load_gist_safetensors
+    llama_noesis_halo_project_gist
+    llama_noesis_halo_revoke
+    llama_noesis_halo_get_metrics
+    llama_noesis_halo_verify_invariants
+    llama_noesis_halo_antipodal_quadrature_f32

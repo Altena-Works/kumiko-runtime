@@ -183,7 +183,12 @@ def parse_muse_agent_output(gen_ids: list[int], tok, tools: list[dict[str, Any]]
 
 
 class PclqOpenAIEngine:
-    """Single-GPU Kumiko Runtime (krt) v2 OpenAI Chat Completions Server Backend."""
+    """
+    Single-GPU Kumiko Runtime (krt) v3 OpenAI Chat Completions Server Backend.
+    Defaults to pure standalone PCLQ (`memory_mode="full"` when no Noesis-Halo bundle is present),
+    and seamlessly supports `PCLQ x Noesis-Halo` (v2 & v3 Strict Total-O(1) memory) via
+    automatic bundle detection or explicit `--memory-mode noesis_halo|noesis_halo_v2|noesis_halo_v3`.
+    """
 
     def __init__(
         self,
@@ -201,6 +206,13 @@ class PclqOpenAIEngine:
         speculative: str = "none",
         spec_max_draft: int = 5,
         sparse_kv_topk_pages: int = 0,
+        memory_mode: str = "auto",
+        noesis_halo_lib: Path | str | None = None,
+        noesis_halo_gist_path: Path | str | None = None,
+        halo_window_size: int | None = None,
+        halo_recall_slots: int | None = None,
+        enable_v3_lattice: bool | str = "auto",
+        enable_tier4_index: bool = False,
     ):
         try:
             from .krt_speculative import NgramPromptDrafter, verify_draft_chain_sampled
@@ -216,8 +228,13 @@ class PclqOpenAIEngine:
         self.prefill_chunk = int(prefill_chunk)
         self.default_reasoning_effort = default_reasoning_effort
         self.spec_max_draft = int(spec_max_draft)
-        self.drafter = NgramPromptDrafter() if speculative == "ngram" else None
         self.lock = threading.Lock()
+
+        nh_overrides: dict[str, Any] = {}
+        if halo_window_size is not None:
+            nh_overrides["window_size"] = int(halo_window_size)
+        if halo_recall_slots is not None:
+            nh_overrides["recall_slots"] = int(halo_recall_slots)
 
         self.rt = KumikoRuntime(
             model_dir=model_dir,
@@ -230,11 +247,24 @@ class PclqOpenAIEngine:
             lut_backend=lut_backend,
             sparse_kv_topk_pages=sparse_kv_topk_pages,
             max_prefill_chunk=prefill_chunk,
+            memory_mode=memory_mode,
+            noesis_halo_lib=noesis_halo_lib,
+            noesis_halo_gist_path=noesis_halo_gist_path,
+            noesis_halo_config=nh_overrides or None,
+            enable_v3_lattice=enable_v3_lattice,
+            enable_tier4_index=enable_tier4_index,
         )
         self.tok = self.rt.tok
         self.text_cfg = self.rt.text_cfg
-        self.kv_cache = self.rt.create_kv_cache(max_seq=self.max_seq)
-        self.rt.bind_kv_cache(self.kv_cache)
+        self.memory_mode = self.rt.memory_mode
+        self.is_halo_mode = self.memory_mode != "full"
+
+        # Speculative decoding is used in standalone Full O(T) mode; Halo mode uses pure M=1 CUDA Graph
+        self.drafter = NgramPromptDrafter() if (speculative == "ngram" and not self.is_halo_mode) else None
+        self.halo_session = self.rt.create_halo_session() if self.is_halo_mode else None
+        self.kv_cache = None if self.is_halo_mode else self.rt.create_kv_cache(max_seq=self.max_seq)
+        if self.kv_cache is not None:
+            self.rt.bind_kv_cache(self.kv_cache)
 
         self.emb_buf = torch.zeros((1, self.text_cfg.hidden_size), device=self.dev, dtype=torch.bfloat16)
         self.out_logits = torch.zeros((self.text_cfg.vocab_size,), device=self.dev, dtype=torch.float32)
@@ -245,10 +275,18 @@ class PclqOpenAIEngine:
             else None
         )
         self.cached_ids: list[int] = []
+        self._last_ingested_turns: int = 0
 
         # Warmup & capture pure C++/CUDA M=1 decode graph (zero dense mask, zero PyTorch ops!)
-        self.kv_cache.pos_gpu.fill_(0)
-        self.kv_cache.cur_len_gpu.fill_(1)
+        if self.is_halo_mode and self.halo_session is not None:
+            self.halo_session.desk.kv.pos_gpu.fill_(0)
+            self.halo_session.desk.kv.cur_len_gpu.fill_(1)
+            self.halo_session.desk.kv_write_slot_gpu.fill_(0)
+            self.halo_session.desk.slot_log_mult[0] = 0.0
+        else:
+            assert self.kv_cache is not None
+            self.kv_cache.pos_gpu.fill_(0)
+            self.kv_cache.cur_len_gpu.fill_(1)
         s = torch.cuda.Stream(device=self.dev)
         s.wait_stream(torch.cuda.current_stream(self.dev))
         with torch.cuda.stream(s):
@@ -260,27 +298,50 @@ class PclqOpenAIEngine:
         with torch.cuda.graph(self.graph):
             self._decode_step_c()
         torch.cuda.synchronize(self.dev)
+        if self.is_halo_mode and self.halo_session is not None:
+            self.halo_session.reset()
 
         alloc_gb = torch.cuda.memory_allocated(self.dev) / (1024**3)
+        kv_mb = (
+            self.halo_session.desk.vram_bytes() / (1024**2)
+            if (self.is_halo_mode and self.halo_session is not None)
+            else self.kv_cache.vram_bytes() / (1024**2)
+        )
         print(
-            f"[krt v2 READY] model={model_id} max_seq={self.max_seq} kv={kv_dtype} "
-            f"({self.kv_cache.vram_bytes()/(1024**2):.0f} MiB) lm={lm_head_dtype} "
-            f"spec={speculative} VRAM={alloc_gb:.2f} GB (C++ graph=ON)",
+            f"[krt v3 READY] model={model_id} mem={self.memory_mode} max_seq={'O(1)' if self.is_halo_mode else self.max_seq} "
+            f"kv={kv_dtype} ({kv_mb:.0f} MiB) lm={lm_head_dtype} "
+            f"spec={speculative if not self.is_halo_mode else 'off(halo)'} VRAM={alloc_gb:.2f} GB (C++ graph=ON)",
             flush=True,
         )
 
     def _decode_step_c(self) -> None:
         st = torch.cuda.current_stream(self.dev).cuda_stream
-        self.rt.lib.krt_engine_decode_step(
-            self.rt._engine_handle,
-            self.emb_buf.data_ptr(),
-            self.kv_cache.block_table.data_ptr(),
-            self.kv_cache.pos_gpu.data_ptr(),
-            self.kv_cache.cur_len_gpu.data_ptr(),
-            self.out_logits.data_ptr(),
-            self.out_tok_gpu.data_ptr(),
-            st,
-        )
+        if self.is_halo_mode and self.halo_session is not None:
+            d = self.halo_session.desk
+            self.rt.lib.krt_engine_decode_step_v3(
+                self.rt._engine_handle,
+                self.emb_buf.data_ptr(),
+                d.kv.block_table.data_ptr(),
+                d.kv.pos_gpu.data_ptr(),
+                d.kv.cur_len_gpu.data_ptr(),
+                d.kv_write_slot_gpu.data_ptr(),
+                0, 0, 0, 0,
+                self.out_logits.data_ptr(),
+                self.out_tok_gpu.data_ptr(),
+                st,
+            )
+        else:
+            assert self.kv_cache is not None
+            self.rt.lib.krt_engine_decode_step(
+                self.rt._engine_handle,
+                self.emb_buf.data_ptr(),
+                self.kv_cache.block_table.data_ptr(),
+                self.kv_cache.pos_gpu.data_ptr(),
+                self.kv_cache.cur_len_gpu.data_ptr(),
+                self.out_logits.data_ptr(),
+                self.out_tok_gpu.data_ptr(),
+                st,
+            )
 
     def _sample(self, logits: torch.Tensor, temperature: float, top_p: float) -> int:
         if temperature <= 1e-5:
@@ -308,73 +369,138 @@ class PclqOpenAIEngine:
             )
             prompt_ids = self.tok.encode(prompt_str, add_special_tokens=False)
             n_prompt = len(prompt_ids)
-            if n_prompt >= self.max_seq - 4:
+            if not self.is_halo_mode and n_prompt >= self.max_seq - 4:
                 raise ContextLengthExceededError(f"Prompt length {n_prompt} exceeds max_seq={self.max_seq}")
 
-            max_tokens = min(
-                int(req.get("max_tokens") or req.get("max_completion_tokens") or 1024),
-                self.max_seq - n_prompt - 1,
-            )
+            req_max_tok = int(req.get("max_tokens") or req.get("max_completion_tokens") or 1024)
+            max_tokens = req_max_tok if self.is_halo_mode else min(req_max_tok, self.max_seq - n_prompt - 1)
             temperature = float(req.get("temperature", 0.0))
             top_p = float(req.get("top_p", 0.95))
 
-            lcp = 0
-            lim = min(len(self.cached_ids), n_prompt - 1)
-            while lcp < lim and self.cached_ids[lcp] == prompt_ids[lcp]:
-                lcp += 1
-
-            t_pf0 = time.perf_counter()
-            pos = lcp
-            while pos < n_prompt:
-                end = min(pos + self.prefill_chunk, n_prompt)
-                self.rt.prefill_chunk(prompt_ids[pos:end], pos, self.kv_cache, self.out_logits)
-                pos = end
-            torch.cuda.synchronize(self.dev)
-            dt_pf = time.perf_counter() - t_pf0
-
-            next_tok = self._sample(self.out_logits, temperature, top_p)
-            gen_ids = [next_tok]
-            full_ctx = list(prompt_ids) + [next_tok]
-            cur_pos = n_prompt
-            spec_steps = 0
-            spec_accepted = 0
-            t_dec0 = time.perf_counter()
-
-            while len(gen_ids) < max_tokens:
-                if next_tok in self.rt.eos_ids or cur_pos >= self.max_seq - 1:
-                    break
-                draft = (
-                    self.drafter.propose(full_ctx, max_draft=min(self.spec_max_draft, self.max_seq - cur_pos - 2, max_tokens - len(gen_ids)))
-                    if self.drafter is not None
-                    else []
-                )
-                if draft and self.spec_logits is not None:
-                    lg_m = self.rt.verify_spec_chain(next_tok, draft, cur_pos, self.kv_cache, self.spec_logits)
-                    new_toks, n_acc = self._verify_sampled(lg_m, draft, temperature, top_p)
-                    spec_steps += 1
-                    spec_accepted += n_acc
-                    for t in new_toks:
-                        gen_ids.append(t)
-                        full_ctx.append(t)
-                        cur_pos += 1
-                        next_tok = t
-                        if t in self.rt.eos_ids or len(gen_ids) >= max_tokens or cur_pos >= self.max_seq - 1:
-                            break
+            halo_route_info: dict[str, Any] | None = None
+            if self.is_halo_mode and self.halo_session is not None:
+                # Strict Total-O(1) Noesis-Halo path: reuse monotonic prefix or reset on diverged conversation
+                lcp = 0
+                if self.cached_ids and n_prompt > len(self.cached_ids) and prompt_ids[: len(self.cached_ids)] == self.cached_ids:
+                    lcp = len(self.cached_ids)
                 else:
-                    self.rt.fetch_embed_async(next_tok, self.emb_buf)
-                    self.kv_cache.set_pos_len_async(cur_pos, cur_pos + 1)
+                    self.halo_session.reset()
+                    self._last_ingested_turns = 0
+
+                # Extract latest user text for TBCR / v3 lattice routing
+                last_user_txt = ""
+                for m in reversed(msgs):
+                    if m.get("role") == "user" and isinstance(m.get("content"), str):
+                        last_user_txt = m["content"]
+                        break
+
+                t_pf0 = time.perf_counter()
+                new_ids = prompt_ids[lcp:]
+                if len(new_ids) > 1:
+                    self.halo_session.prefill_tokens(new_ids[:-1], self.out_logits)
+                    halo_route_info = self.halo_session.route_and_inject_recall(
+                        new_ids, query_text=last_user_txt, commit_turn_state=True
+                    )
+                    self.halo_session.prefill_tokens(new_ids[-1:], self.out_logits)
+                elif len(new_ids) == 1:
+                    halo_route_info = self.halo_session.route_and_inject_recall(
+                        prompt_ids[-256:], query_text=last_user_txt, commit_turn_state=True
+                    )
+                    self.halo_session.prefill_tokens(new_ids, self.out_logits)
+                torch.cuda.synchronize(self.dev)
+                dt_pf = time.perf_counter() - t_pf0
+
+                # Optional v3 Pillar 2/3 EpistemicCrystalLattice turn crystallization
+                if self.halo_session.lattice is not None and self.halo_session.lattice.available:
+                    for ti in range(self._last_ingested_turns, len(msgs)):
+                        mc = msgs[ti].get("content")
+                        if isinstance(mc, str) and mc.strip():
+                            self.halo_session.lattice.ingest_turn(
+                                mc,
+                                role=str(msgs[ti].get("role") or "user"),
+                                hidden_tap_f32=self.halo_session.last_tap_hidden_f32 if ti == len(msgs) - 1 else None,
+                            )
+                    self._last_ingested_turns = len(msgs)
+
+                next_tok = self._sample(self.out_logits, temperature, top_p)
+                gen_ids = [next_tok]
+                spec_steps = 0
+                spec_accepted = 0
+                t_dec0 = time.perf_counter()
+                while len(gen_ids) < max_tokens:
+                    if next_tok in self.rt.eos_ids:
+                        break
+                    cur_in_tok = next_tok
+                    self.rt.fetch_embed_async(cur_in_tok, self.emb_buf)
+                    pos, w_slot = self.halo_session.prepare_decode_step()
                     self.graph.replay()
+                    self.halo_session.commit_decode_step(cur_in_tok, pos, w_slot)
                     if temperature <= 1e-5:
                         next_tok = int(self.out_tok_gpu.item())
                     else:
                         next_tok = self._sample(self.out_logits, temperature, top_p)
                     gen_ids.append(next_tok)
-                    full_ctx.append(next_tok)
-                    cur_pos += 1
+                torch.cuda.synchronize(self.dev)
+                dt_dec = time.perf_counter() - t_dec0
+                self.cached_ids = prompt_ids + gen_ids[:-1]
+            else:
+                lcp = 0
+                lim = min(len(self.cached_ids), n_prompt - 1)
+                while lcp < lim and self.cached_ids[lcp] == prompt_ids[lcp]:
+                    lcp += 1
 
-            torch.cuda.synchronize(self.dev)
-            dt_dec = time.perf_counter() - t_dec0
-            self.cached_ids = prompt_ids + gen_ids[:-1]
+                t_pf0 = time.perf_counter()
+                pos = lcp
+                while pos < n_prompt:
+                    end = min(pos + self.prefill_chunk, n_prompt)
+                    self.rt.prefill_chunk(prompt_ids[pos:end], pos, self.kv_cache, self.out_logits)
+                    pos = end
+                torch.cuda.synchronize(self.dev)
+                dt_pf = time.perf_counter() - t_pf0
+
+                next_tok = self._sample(self.out_logits, temperature, top_p)
+                gen_ids = [next_tok]
+                full_ctx = list(prompt_ids) + [next_tok]
+                cur_pos = n_prompt
+                spec_steps = 0
+                spec_accepted = 0
+                t_dec0 = time.perf_counter()
+
+                while len(gen_ids) < max_tokens:
+                    if next_tok in self.rt.eos_ids or cur_pos >= self.max_seq - 1:
+                        break
+                    draft = (
+                        self.drafter.propose(full_ctx, max_draft=min(self.spec_max_draft, self.max_seq - cur_pos - 2, max_tokens - len(gen_ids)))
+                        if self.drafter is not None
+                        else []
+                    )
+                    if draft and self.spec_logits is not None:
+                        lg_m = self.rt.verify_spec_chain(next_tok, draft, cur_pos, self.kv_cache, self.spec_logits)
+                        new_toks, n_acc = self._verify_sampled(lg_m, draft, temperature, top_p)
+                        spec_steps += 1
+                        spec_accepted += n_acc
+                        for t in new_toks:
+                            gen_ids.append(t)
+                            full_ctx.append(t)
+                            cur_pos += 1
+                            next_tok = t
+                            if t in self.rt.eos_ids or len(gen_ids) >= max_tokens or cur_pos >= self.max_seq - 1:
+                                break
+                    else:
+                        self.rt.fetch_embed_async(next_tok, self.emb_buf)
+                        self.kv_cache.set_pos_len_async(cur_pos, cur_pos + 1)
+                        self.graph.replay()
+                        if temperature <= 1e-5:
+                            next_tok = int(self.out_tok_gpu.item())
+                        else:
+                            next_tok = self._sample(self.out_logits, temperature, top_p)
+                        gen_ids.append(next_tok)
+                        full_ctx.append(next_tok)
+                        cur_pos += 1
+
+                torch.cuda.synchronize(self.dev)
+                dt_dec = time.perf_counter() - t_dec0
+                self.cached_ids = prompt_ids + gen_ids[:-1]
 
             parsed = parse_muse_agent_output(gen_ids, self.tok, tools=tools)
             msg_out: dict[str, Any] = {"role": "assistant", "content": parsed["content"]}
@@ -384,24 +510,45 @@ class PclqOpenAIEngine:
                 msg_out["tool_calls"] = parsed["tool_calls"]
             finish_reason = "tool_calls" if parsed["tool_calls"] else ("stop" if gen_ids[-1] in self.rt.eos_ids else "length")
 
+            usage: dict[str, Any] = {
+                "prompt_tokens": n_prompt,
+                "completion_tokens": len(gen_ids),
+                "total_tokens": n_prompt + len(gen_ids),
+                "prefix_cached_tokens": lcp,
+                "prefill_tok_s": round((n_prompt - lcp) / max(dt_pf, 1e-6), 1),
+                "decode_tok_s": round(max(len(gen_ids) - 1, 1) / max(dt_dec, 1e-6), 2),
+                "spec_steps": spec_steps,
+                "spec_accepted": spec_accepted,
+                "memory_mode": self.memory_mode,
+                "latency_s": round(time.perf_counter() - t0, 3),
+            }
+            if halo_route_info is not None:
+                usage["noesis_halo"] = {
+                    "regime": halo_route_info.get("regime"),
+                    "abstained": halo_route_info.get("abstained"),
+                    "recalled_slots": halo_route_info.get("recalled_slots", 0),
+                }
+
             return {
                 "id": f"chatcmpl-{uuid.uuid4().hex[:16]}",
                 "object": "chat.completion",
                 "created": int(time.time()),
                 "model": self.model_id,
                 "choices": [{"index": 0, "message": msg_out, "finish_reason": finish_reason}],
-                "usage": {
-                    "prompt_tokens": n_prompt,
-                    "completion_tokens": len(gen_ids),
-                    "total_tokens": n_prompt + len(gen_ids),
-                    "prefix_cached_tokens": lcp,
-                    "prefill_tok_s": round((n_prompt - lcp) / max(dt_pf, 1e-6), 1),
-                    "decode_tok_s": round(max(len(gen_ids) - 1, 1) / max(dt_dec, 1e-6), 2),
-                    "spec_steps": spec_steps,
-                    "spec_accepted": spec_accepted,
-                    "latency_s": round(time.perf_counter() - t0, 3),
-                },
+                "usage": usage,
             }
+
+    def get_halo_metrics(self) -> dict[str, Any]:
+        with self.lock:
+            if not self.is_halo_mode or self.halo_session is None:
+                return {"enabled": False, "memory_mode": self.memory_mode}
+            return {"enabled": True, "memory_mode": self.memory_mode, **self.halo_session.get_metrics()}
+
+    def revoke_halo_entity(self, entity: str) -> dict[str, Any]:
+        with self.lock:
+            if not self.is_halo_mode or self.halo_session is None:
+                return {"enabled": False, "revoked": 0}
+            return {"enabled": True, "entity": entity, **self.halo_session.revoke(entity)}
 
 
 class _StandaloneSelftestTokenizer:
@@ -501,11 +648,26 @@ def run_cpu_selftest(base_dir: Path | None = None) -> None:
     assert int(fw2_len[64]) == 4
     assert int(fw2_val[64]) == (0x0901 | (0x01F9 << 16))
 
-    print("[krt v2 CPU SELFTEST PASS]", flush=True)
+    # Verify standalone PCLQ vs PCLQ x Noesis-Halo bundle auto-detection (0 GPU)
+    import tempfile
+    try:
+        from .krt_noesis_halo import attach_noesis_halo_to_pclq_bundle, detect_noesis_halo_bundle
+    except ImportError:
+        from krt_noesis_halo import attach_noesis_halo_to_pclq_bundle, detect_noesis_halo_bundle
+    with tempfile.TemporaryDirectory() as td:
+        pure_dir = Path(td) / "pure_pclq"
+        pure_dir.mkdir()
+        (pure_dir / "config.json").write_text('{"model_type": "muse_glimmer"}', encoding="utf-8")
+        assert detect_noesis_halo_bundle(pure_dir) is None, "Pure PCLQ dir must default to standalone (None)"
+        attach_noesis_halo_to_pclq_bundle(pure_dir, halo_version="v3")
+        binfo = detect_noesis_halo_bundle(pure_dir)
+        assert binfo is not None and binfo.version == "v3" and binfo.strict_o1_config.get("enable_quadrature_coarsening") is True
+
+    print("[krt v3 CPU SELFTEST PASS]", flush=True)
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Kumiko Runtime (krt) v2 Single-GPU OpenAI Server")
+    ap = argparse.ArgumentParser(description="Kumiko Runtime (krt) v3 Single-GPU OpenAI Server")
     ap.add_argument("--selftest", action="store_true")
     ap.add_argument("--model-dir", type=Path, default=Path(os.environ["PCLQ_MODEL_DIR"]) if "PCLQ_MODEL_DIR" in os.environ else None)
     ap.add_argument("--base-dir", type=Path, default=Path(os.environ["PCLQ_BASE_DIR"]) if "PCLQ_BASE_DIR" in os.environ else None)
@@ -522,6 +684,19 @@ def main() -> None:
     ap.add_argument("--speculative", type=str, default="none", choices=["none", "ngram"])
     ap.add_argument("--spec-max-draft", type=int, default=5)
     ap.add_argument("--sparse-kv-topk", type=int, default=0, help="Option 1 sparse KV page top-K (0=full dense O(T))")
+    ap.add_argument(
+        "--memory-mode",
+        type=str,
+        default="auto",
+        choices=["auto", "full", "noesis_halo", "noesis_halo_v2", "noesis_halo_v3"],
+        help="auto: standalone PCLQ full O(T) by default, or Noesis-Halo v2/v3 if bundle detected",
+    )
+    ap.add_argument("--noesis-halo-lib", type=Path, default=None, help="Explicit path to noesis_halo/noesis_halo_core DLL/SO")
+    ap.add_argument("--noesis-halo-gist", type=Path, default=None, help="Optional SafeTensors path with noesis_halo_gist.* weights")
+    ap.add_argument("--halo-window-size", type=int, default=None, help="Noesis-Halo Tier-0 circular window size (default 1024)")
+    ap.add_argument("--halo-recall-slots", type=int, default=None, help="Noesis-Halo Tier-0 recall bank slots (default 512)")
+    ap.add_argument("--halo-v3-lattice", action=argparse.BooleanOptionalAction, default=None, help="Enable/disable optional v3 EpistemicCrystalLattice bridge")
+    ap.add_argument("--tier4-index", action="store_true", help="Enable optional GPU Tier-4 FilteredAnnIndex sidecar")
     args = ap.parse_args()
     if args.selftest:
         run_cpu_selftest(args.base_dir)
@@ -543,6 +718,13 @@ def main() -> None:
         speculative=args.speculative,
         spec_max_draft=args.spec_max_draft,
         sparse_kv_topk_pages=args.sparse_kv_topk,
+        memory_mode=args.memory_mode,
+        noesis_halo_lib=args.noesis_halo_lib,
+        noesis_halo_gist_path=args.noesis_halo_gist,
+        halo_window_size=args.halo_window_size,
+        halo_recall_slots=args.halo_recall_slots,
+        enable_v3_lattice="auto" if args.halo_v3_lattice is None else bool(args.halo_v3_lattice),
+        enable_tier4_index=bool(args.tier4_index),
     )
 
     class Handler(BaseHTTPRequestHandler):
@@ -560,13 +742,17 @@ def main() -> None:
         def do_GET(self):
             if self.path == "/v1/models":
                 self._send(200, {"object": "list", "data": [{"id": engine.model_id, "object": "model"}]})
+            elif self.path == "/v1/noesis_halo/metrics":
+                self._send(200, engine.get_halo_metrics())
             else:
                 self._send(200, {
                     "status": "ok",
-                    "engine": "kumiko-runtime-v2",
+                    "engine": "kumiko-runtime-v3",
                     "model": engine.model_id,
                     "gpu": engine.rt.profile["gpu_name"],
                     "cc": engine.rt.profile["cc"],
+                    "memory_mode": engine.memory_mode,
+                    "halo_bundle_detected": engine.rt.halo_bundle is not None,
                     "kv_dtype": engine.rt.kv_dtype,
                     "lm_head_dtype": engine.rt.lm_head_dtype,
                 })
@@ -575,14 +761,21 @@ def main() -> None:
             ln = int(self.headers.get("Content-Length", "0"))
             req = json.loads(self.rfile.read(ln).decode("utf-8"))
             try:
-                self._send(200, engine.chat_completion(req))
+                if self.path == "/v1/noesis_halo/revoke":
+                    ent = str(req.get("entity") or "")
+                    if not ent:
+                        self._send(400, {"error": {"message": "entity is required", "type": "invalid_request_error"}})
+                    else:
+                        self._send(200, engine.revoke_halo_entity(ent))
+                else:
+                    self._send(200, engine.chat_completion(req))
             except ContextLengthExceededError as e:
                 self._send(400, {"error": {"message": str(e), "type": "context_length_exceeded"}})
             except Exception as e:
                 self._send(500, {"error": {"message": str(e), "type": "server_error"}})
 
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
-    print(f"[krt v2] Listening on http://{args.host}:{args.port}/v1/chat/completions", flush=True)
+    print(f"[krt v3] Listening on http://{args.host}:{args.port}/v1/chat/completions (mem={engine.memory_mode})", flush=True)
     srv.serve_forever()
 
 

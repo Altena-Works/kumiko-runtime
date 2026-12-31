@@ -22,6 +22,8 @@
 #include "krt_arch_hal.cuh"
 #include "krt_rt_kv_pruner.cuh"
 #include "krt_paged_kv_attn.cuh"
+#include "krt_spatial_index.cuh"
+#include "krt_moe.cuh"
 
 // ==============================================================================
 // 1. SMEM-ADAPTIVE Q_L INPUT PREP & FUSED 4-IN-1 NORM/RESIDUAL/Q_L KERNELS
@@ -3344,7 +3346,7 @@ KRT_EXPORT void launch_krt_qknorm_rope_paged_kv_write(
     float rms_eps, float qk_scale_factor, float rope_theta, int apply_qk_norm, void* stream
 ) {
     KrtLayerKvDesc kv{k_pool, v_pool, (__half*)k_scales, (__half*)v_scales,
-                      (__half*)page_centroids, (KrtPageAabb3D*)page_aabbs, kv_dtype, max_pages};
+                      (__half*)page_centroids, (KrtPageAabb3D*)page_aabbs, kv_dtype, max_pages, nullptr};
     krt_dispatch_qknorm_rope_kv_write(
         (__nv_bfloat16*)Q_bf16, (const __nv_bfloat16*)K_bf16, (const __nv_bfloat16*)V_bf16,
         kv, block_table, pos_ids, pos_gpu, kv_slots,
@@ -3363,7 +3365,7 @@ KRT_EXPORT void launch_krt_gqa_paged_decode(
     int sliding_window, float attn_scale, int active_stride, void* stream
 ) {
     KrtLayerKvDesc kv{k_pool, v_pool, (__half*)k_scales, (__half*)v_scales,
-                      (__half*)page_centroids, (KrtPageAabb3D*)page_aabbs, kv_dtype, max_pages};
+                      (__half*)page_centroids, (KrtPageAabb3D*)page_aabbs, kv_dtype, max_pages, nullptr};
     krt_dispatch_gqa_paged_decode(
         (const __nv_bfloat16*)Q_bf16, kv, block_table, cur_len_gpu, active_pages, n_active_gpu,
         part_o, part_m, part_l, (__nv_bfloat16*)out_bf16,
@@ -3379,7 +3381,7 @@ KRT_EXPORT void launch_krt_gqa_paged_prefill_or_tree(
     void* out_bf16, int M, int n_q_heads, int n_kv_heads, int head_dim,
     int prefix_len, int start_pos, int sliding_window, float attn_scale, void* stream
 ) {
-    KrtLayerKvDesc kv{k_pool, v_pool, (__half*)k_scales, (__half*)v_scales, nullptr, nullptr, kv_dtype, max_pages};
+    KrtLayerKvDesc kv{k_pool, v_pool, (__half*)k_scales, (__half*)v_scales, nullptr, nullptr, kv_dtype, max_pages, nullptr};
     krt_dispatch_gqa_paged_prefill_or_tree(
         (const __nv_bfloat16*)Q_bf16, kv, block_table, pos_ids, tree_mask, (__nv_bfloat16*)out_bf16,
         M, n_q_heads, n_kv_heads, head_dim, prefix_len, start_pos, sliding_window, attn_scale,
@@ -3415,4 +3417,193 @@ KRT_EXPORT void launch_krt_rmsnorm_bf16(
     k_krt_rmsnorm_bf16<<<M, 256, 0, (cudaStream_t)stream>>>(
         (const __nv_bfloat16*)x_in, (const __nv_bfloat16*)w, (__nv_bfloat16*)y_out,
         eps, w_offset, M, K);
+}
+
+// ==============================================================================
+// Kumiko Runtime (krt) v3 C API Exports — Noesis-Halo, Spatial Index & MoE
+// ==============================================================================
+KRT_EXPORT void launch_krt_gqa_paged_decode_v3(
+    const void* Q_bf16,
+    void* k_pool, void* v_pool, void* k_scales, void* v_scales,
+    void* page_centroids, void* page_aabbs, const float* slot_log_mult,
+    int kv_dtype, int max_pages,
+    const int32_t* block_table, const int32_t* cur_len_gpu,
+    const int32_t* active_pages, const int32_t* n_active_gpu, const int32_t* active_buf_idx_gpu,
+    float* part_o, float* part_m, float* part_l, void* out_bf16,
+    int n_q_heads, int n_kv_heads, int head_dim, int n_splits,
+    int sliding_window, float attn_scale, int active_stride, void* stream
+) {
+    KrtLayerKvDesc kv{k_pool, v_pool, (__half*)k_scales, (__half*)v_scales,
+                      (__half*)page_centroids, (KrtPageAabb3D*)page_aabbs, kv_dtype, max_pages, slot_log_mult};
+    krt_dispatch_gqa_paged_decode(
+        (const __nv_bfloat16*)Q_bf16, kv, block_table, cur_len_gpu, active_pages, n_active_gpu,
+        part_o, part_m, part_l, (__nv_bfloat16*)out_bf16,
+        n_q_heads, n_kv_heads, head_dim, n_splits, sliding_window, attn_scale, active_stride,
+        (cudaStream_t)stream, active_buf_idx_gpu);
+}
+
+KRT_EXPORT void launch_krt_gqa_paged_prefill_v3(
+    const void* Q_bf16,
+    void* k_pool, void* v_pool, void* k_scales, void* v_scales, const float* slot_log_mult,
+    int kv_dtype, int max_pages,
+    const int32_t* block_table, const int32_t* pos_ids, const uint32_t* tree_mask,
+    void* out_bf16, int M, int n_q_heads, int n_kv_heads, int head_dim,
+    int prefix_len, int start_pos, int sliding_window, float attn_scale, void* stream
+) {
+    KrtLayerKvDesc kv{k_pool, v_pool, (__half*)k_scales, (__half*)v_scales, nullptr, nullptr, kv_dtype, max_pages, slot_log_mult};
+    krt_dispatch_gqa_paged_prefill_or_tree(
+        (const __nv_bfloat16*)Q_bf16, kv, block_table, pos_ids, tree_mask, (__nv_bfloat16*)out_bf16,
+        M, n_q_heads, n_kv_heads, head_dim, prefix_len, start_pos, sliding_window, attn_scale,
+        (cudaStream_t)stream);
+}
+
+KRT_EXPORT void launch_krt_gqa_halo_desk_prefill(
+    const void* Q_bf16,
+    void* k_pool, void* v_pool, void* k_scales, void* v_scales, const float* slot_log_mult,
+    int kv_dtype, int max_pages,
+    const int32_t* block_table, void* out_bf16,
+    int M, int n_q_heads, int n_kv_heads, int head_dim,
+    int desk_len, int window_base, int window_size, int ring_chunk_start, float attn_scale, void* stream
+) {
+    KrtLayerKvDesc kv{k_pool, v_pool, (__half*)k_scales, (__half*)v_scales, nullptr, nullptr, kv_dtype, max_pages, slot_log_mult};
+    krt_dispatch_gqa_halo_desk_prefill(
+        (const __nv_bfloat16*)Q_bf16, kv, block_table, (__nv_bfloat16*)out_bf16,
+        M, n_q_heads, n_kv_heads, head_dim, desk_len, window_base, window_size, ring_chunk_start,
+        attn_scale, (cudaStream_t)stream);
+}
+
+KRT_EXPORT void launch_krt_paged_kv_extract_f32(
+    void* k_pool, void* v_pool, void* k_scales, void* v_scales,
+    int kv_dtype, int max_pages,
+    const int32_t* block_table, const int32_t* slot_indices,
+    float* out_k_f32, float* out_v_f32, int n_ev, int n_kv_heads, int head_dim, void* stream
+) {
+    KrtLayerKvDesc kv{k_pool, v_pool, (__half*)k_scales, (__half*)v_scales, nullptr, nullptr, kv_dtype, max_pages, nullptr};
+    krt_dispatch_paged_kv_extract_f32(kv, block_table, slot_indices, out_k_f32, out_v_f32, n_ev, n_kv_heads, head_dim, (cudaStream_t)stream);
+}
+
+KRT_EXPORT void launch_krt_paged_kv_inject_f32(
+    const float* in_k_f32, const float* in_v_f32,
+    void* k_pool, void* v_pool, void* k_scales, void* v_scales,
+    int kv_dtype, int max_pages,
+    const int32_t* block_table, const int32_t* slot_indices,
+    int n_inj, int n_kv_heads, int head_dim, void* stream
+) {
+    KrtLayerKvDesc kv{k_pool, v_pool, (__half*)k_scales, (__half*)v_scales, nullptr, nullptr, kv_dtype, max_pages, nullptr};
+    krt_dispatch_paged_kv_inject_f32(in_k_f32, in_v_f32, kv, block_table, slot_indices, n_inj, n_kv_heads, head_dim, (cudaStream_t)stream);
+}
+
+KRT_EXPORT void launch_krt_gqa_query_mean_f32(
+    const void* Q_bf16, float* out_q_mean, int M, int n_q_heads, int n_kv_heads, int head_dim, void* stream
+) {
+    k_krt_gqa_query_mean_f32<<<dim3(M, n_kv_heads, 1), 128, 0, (cudaStream_t)stream>>>(
+        (const __nv_bfloat16*)Q_bf16, out_q_mean, M, n_q_heads, n_kv_heads, head_dim);
+}
+
+// Spatial Index Engine C Exports (CUDA 2-Stage IVF, Prefix/Interval, 2-Stage 128D KV Pruner, Native 3D VLA)
+KRT_EXPORT void launch_krt_idx_project_4x3d_f16(
+    const void* vecs_f16, void* out_sub_f32, int N, int D, void* stream
+) {
+    if (N <= 0) return;
+    k_krt_idx_project_4x3d_f16<<<(N + 3) / 4, 128, 0, (cudaStream_t)stream>>>(
+        (const __half*)vecs_f16, (KrtMultiSubspace3D*)out_sub_f32, N, D);
+}
+
+KRT_EXPORT void launch_krt_idx_ivf_query(
+    const void* queries_f16, const void* filters,
+    const void* centroids_f16, int32_t* probe_ids_scratch,
+    const int32_t* list_offsets, const int32_t* list_item_ids,
+    const void* list_vecs_f16, const void* list_meta,
+    int32_t* out_ids, float* out_scores, int32_t* out_cnt,
+    int Q, int C, int D, int nprobe, int top_k, void* stream
+) {
+    if (Q <= 0 || C <= 0) return;
+    cudaStream_t st = (cudaStream_t)stream;
+    size_t smem1 = ((size_t)((D + 7) & ~7) + (size_t)C) * sizeof(float);
+    ensure_smem(k_krt_idx_ivf_select_clusters, smem1);
+    k_krt_idx_ivf_select_clusters<<<Q, 256, smem1, st>>>(
+        (const __half*)queries_f16, (const __half*)centroids_f16, probe_ids_scratch, Q, C, D, nprobe);
+
+    size_t smem2 = ((size_t)((D + 7) & ~7) + 8u * 64u) * sizeof(float) + 8u * 64u * sizeof(int32_t);
+    ensure_smem(k_krt_idx_ivf_filtered_rerank, smem2);
+    k_krt_idx_ivf_filtered_rerank<<<Q, 256, smem2, st>>>(
+        (const __half*)queries_f16, (const KrtSpatialFilter*)filters, probe_ids_scratch,
+        list_offsets, list_item_ids, (const __half*)list_vecs_f16, (const KrtItemMeta*)list_meta,
+        out_ids, out_scores, out_cnt, Q, D, nprobe, top_k);
+}
+
+KRT_EXPORT void launch_krt_idx_prefix_interval_match(
+    const uint64_t* sorted_hashes, const int32_t* entry_lens,
+    const int32_t* entry_blocks, const int32_t* entry_tenants,
+    const uint64_t* q_hashes, const int32_t* q_min_lens,
+    const int32_t* q_max_lens, const int32_t* q_tenants,
+    int32_t* out_block_ids, int32_t* out_match_len, int N, int Q, void* stream
+) {
+    if (Q <= 0) return;
+    k_krt_idx_prefix_interval_match<<<(Q + 255) / 256, 256, 0, (cudaStream_t)stream>>>(
+        sorted_hashes, entry_lens, entry_blocks, entry_tenants,
+        q_hashes, q_min_lens, q_max_lens, q_tenants, out_block_ids, out_match_len, N, Q);
+}
+
+KRT_EXPORT void launch_krt_build_macro_centroids(
+    const void* page_centroids_f16, const int32_t* block_table,
+    void* macro_centroids_f16, int n_pages, int n_kv_heads, int head_dim, void* stream
+) {
+    int n_mb = (n_pages + KRT_MACRO_PAGES - 1) / KRT_MACRO_PAGES;
+    if (n_mb <= 0) return;
+    k_krt_build_macro_centroids<<<dim3(n_mb, n_kv_heads, 1), 128, 0, (cudaStream_t)stream>>>(
+        (const __half*)page_centroids_f16, block_table, (__half*)macro_centroids_f16,
+        n_pages, n_kv_heads, head_dim);
+}
+
+KRT_EXPORT void launch_krt_sparse_kv_prune_2stage_128d(
+    const void* Q_bf16, const void* macro_centroids_f16,
+    const void* page_centroids_f16, const void* page_aabbs,
+    const int32_t* block_table, const int32_t* cur_len_gpu,
+    float* macro_scores, int32_t* sel_macros, float* cand_scores, int32_t* cand_lps,
+    int32_t* active_pages_out, int32_t* n_active_out,
+    int n_q_heads, int n_kv_heads, int head_dim,
+    int sliding_window, int sink_pages, int recent_pages, int topk_pages, int top_macros, void* stream
+) {
+    k_krt_sparse_kv_prune_2stage_128d<<<n_kv_heads, 256, 0, (cudaStream_t)stream>>>(
+        (const __nv_bfloat16*)Q_bf16, (const __half*)macro_centroids_f16,
+        (const __half*)page_centroids_f16, (const KrtPageAabb3D*)page_aabbs,
+        block_table, cur_len_gpu, macro_scores, sel_macros, cand_scores, cand_lps,
+        active_pages_out, n_active_out,
+        n_q_heads, n_kv_heads, head_dim, sliding_window, sink_pages, recent_pages, topk_pages, top_macros);
+}
+
+KRT_EXPORT void launch_krt_double_buf_swap(int32_t* active_buf_idx, void* stream) {
+    k_krt_double_buf_swap<<<1, 1, 0, (cudaStream_t)stream>>>(active_buf_idx);
+}
+
+KRT_EXPORT void launch_krt_spatial_3d_radius_query(
+    const float* points_xyz, const float* queries_xyz, const float* radii_sq,
+    int32_t* out_ids, int32_t* out_cnt, int N, int Q, int max_hits, void* stream
+) {
+    if (Q <= 0) return;
+    k_krt_spatial_3d_radius_query<<<Q, 256, 0, (cudaStream_t)stream>>>(
+        points_xyz, queries_xyz, radii_sq, out_ids, out_cnt, N, Q, max_hits);
+}
+
+// Sparse MoE C Exports
+KRT_EXPORT void launch_krt_moe_router_topk_f32(
+    const float* logits, int32_t* topk_ids, float* topk_weights,
+    int M, int E, int K, int mode, int renormalize, void* stream
+) {
+    if (M <= 0 || E <= 0) return;
+    size_t smem = (size_t)E * sizeof(float);
+    k_krt_moe_router_topk_f32<<<M, 256, smem, (cudaStream_t)stream>>>(
+        logits, topk_ids, topk_weights, M, E, K, mode, renormalize);
+}
+
+KRT_EXPORT void launch_krt_moe_weighted_combine_bf16(
+    const void* expert_outs_bf16, const float* topk_weights,
+    const void* shared_out_bf16, void* y_out_bf16,
+    int M, int K, int H, void* stream
+) {
+    if (M <= 0) return;
+    k_krt_moe_weighted_combine_bf16<<<dim3(M, (H + 255) / 256, 1), 256, 0, (cudaStream_t)stream>>>(
+        (const __nv_bfloat16*)expert_outs_bf16, topk_weights,
+        (const __nv_bfloat16*)shared_out_bf16, (__nv_bfloat16*)y_out_bf16, M, K, H);
 }

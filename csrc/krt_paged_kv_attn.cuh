@@ -36,6 +36,7 @@ struct KrtLayerKvDesc {
     KrtPageAabb3D* page_aabbs;    // optional [max_pages, n_kv_heads] 3D projected Key AABBs
     int            kv_dtype;      // KrtKvDtype
     int            max_pages;
+    const float*   slot_log_mult; // v3 optional [max_pages * 16] FP32 +log(m_r) bias & -1e30 mask (nullptr = Option 1 O(T))
 };
 
 // ==============================================================================
@@ -155,14 +156,15 @@ __global__ void k_krt_qknorm_rope_paged_kv_write(
     const int32_t*       __restrict__ pos_gpu,      // [1] base position when pos_ids == nullptr
     const int32_t*       __restrict__ kv_slots,     // optional [M] explicit KV logical slots (for branching trees)
     int M, int n_q_heads, int n_kv_heads, int head_dim,
-    float rms_eps, float qk_scale_factor, float rope_theta, int apply_qk_norm
+    float rms_eps, float qk_scale_factor, float rope_theta, int apply_qk_norm,
+    int ring_cap = 0
 ) {
     const int m = blockIdx.x;
     const int h_global = blockIdx.y;
     if (m >= M) return;
     const int lane = threadIdx.x;
     const int pos = (pos_ids != nullptr) ? pos_ids[m] : (pos_gpu[0] + m);
-    const int kv_pos = (kv_slots != nullptr) ? kv_slots[m] : pos;
+    const int kv_pos = (kv_slots != nullptr) ? kv_slots[m] : ((ring_cap > 0) ? (pos % ring_cap) : pos);
     const int half_d = head_dim >> 1;
 
     __shared__ float s_vec[256];
@@ -303,7 +305,10 @@ k_krt_gqa_paged_flash_decode_split(
     float*               __restrict__ part_m,       // [n_q_heads, n_splits]
     float*               __restrict__ part_l,       // [n_q_heads, n_splits]
     int n_q_heads, int n_kv_heads, int n_splits,
-    int sliding_window, float attn_scale, int active_stride
+    int sliding_window, float attn_scale, int active_stride,
+    const int32_t*       __restrict__ active_buf_idx_gpu = nullptr, // v3 optional [1] double-buffer index (0 or 1)
+    int ring_pages = 0,                                             // v3 optional SWA circular ring pages (0 = linear O(T))
+    int cur_len_bias = 0                                            // v3 optional bias (+1 when cur_len_gpu points to pos_gpu)
 ) {
     static_assert(HEAD_DIM % 32 == 0 && HEAD_DIM <= 256, "HEAD_DIM must be multiple of 32 and <= 256");
     constexpr int D_PER_LANE = HEAD_DIM / 32; // 4 for HEAD_DIM=128
@@ -315,14 +320,17 @@ k_krt_gqa_paged_flash_decode_split(
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int gqa_ratio = n_q_heads / n_kv_heads;
-    const int cur_len = cur_len_gpu[0];
+    const int cur_len = cur_len_gpu[0] + cur_len_bias;
     const int t_start = (sliding_window > 0 && cur_len > sliding_window) ? (cur_len - sliding_window) : 0;
 
-    // Determine logical page list range owned by this split
+    // Determine logical page list range owned by this split (supports v3 async double-buffered candidates!)
     const bool use_sparse = (active_pages != nullptr && n_active_gpu != nullptr);
+    const int  buf_sel    = (use_sparse && active_buf_idx_gpu != nullptr) ? (__ldg(&active_buf_idx_gpu[0]) & 1) : 0;
+    const int32_t* act_pages_cur = use_sparse ? (active_pages + (size_t)buf_sel * (size_t)n_kv_heads * (size_t)active_stride) : nullptr;
+    const int32_t* n_act_cur     = use_sparse ? (n_active_gpu + (size_t)buf_sel * (size_t)n_kv_heads) : nullptr;
     const int first_lp = t_start / KRT_PAGE_SIZE;
     const int last_lp  = (cur_len - 1) / KRT_PAGE_SIZE;
-    const int n_total_pages = use_sparse ? n_active_gpu[kvh] : (last_lp - first_lp + 1);
+    const int n_total_pages = use_sparse ? n_act_cur[kvh] : (last_lp - first_lp + 1);
     const int pages_per_sp = (n_total_pages + n_splits - 1) / n_splits;
     const int p_begin = sp * pages_per_sp;
     const int p_end   = min(p_begin + pages_per_sp, n_total_pages);
@@ -351,9 +359,10 @@ k_krt_gqa_paged_flash_decode_split(
     __shared__ __half s_v[KRT_PAGE_SIZE][HEAD_DIM];
 
     for (int pi = p_begin; pi < p_end; ++pi) {
-        const int lp = use_sparse ? __ldg(&active_pages[(size_t)kvh * active_stride + pi]) : (first_lp + pi);
+        const int lp_logical = use_sparse ? __ldg(&act_pages_cur[(size_t)kvh * active_stride + pi]) : (first_lp + pi);
+        const int lp = (ring_pages > 0 && !use_sparse) ? (lp_logical % ring_pages) : lp_logical;
         const int pp = __ldg(&block_table[lp]);
-        const int page_t0 = lp * KRT_PAGE_SIZE;
+        const int page_t0 = lp_logical * KRT_PAGE_SIZE;
 
         // Vectorized collaborative load of 16xHEAD_DIM K & V into SMEM ONCE for all Q-heads!
         // 128 threads = 16 tokens x 8 threads/token -> each thread loads ELEMS_PER_T = HEAD_DIM/8 contiguous elements!
@@ -454,6 +463,8 @@ k_krt_gqa_paged_flash_decode_split(
         for (int sl = 0; sl < KRT_PAGE_SIZE; ++sl) {
             int tok = page_t0 + sl;
             if (tok < t_start || tok >= cur_len) continue;
+            float log_m = (kv.slot_log_mult != nullptr) ? __ldg(&kv.slot_log_mult[tok]) : 0.0f;
+            if (log_m < -1e29f) continue;
             float k_val[D_PER_LANE];
             float v_val[D_PER_LANE];
             #pragma unroll
@@ -467,6 +478,7 @@ k_krt_gqa_paged_flash_decode_split(
                 for (int i = 0; i < D_PER_LANE; ++i) dot = fmaf(q_reg[qi][i], k_val[i], dot);
                 #pragma unroll
                 for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xFFFFFFFFu, dot, o);
+                dot += log_m;
 
                 float m_new = fmaxf(m_max[qi], dot);
                 float alpha = __expf(m_max[qi] - m_new);
@@ -548,7 +560,8 @@ k_krt_gqa_paged_prefill_or_tree(
     const uint32_t*      __restrict__ tree_mask,    // [M] bitmask over draft tokens 0..M-1 (nullptr = causal prefill)
     __nv_bfloat16*       __restrict__ out,          // [M, n_q_heads, HEAD_DIM]
     int M, int n_q_heads, int n_kv_heads,
-    int prefix_len, int start_pos, int sliding_window, float attn_scale
+    int prefix_len, int start_pos, int sliding_window, float attn_scale,
+    int ring_pages = 0
 ) {
     constexpr int D_PER_LANE = HEAD_DIM / 32;
     const int qh = blockIdx.x;
@@ -573,8 +586,11 @@ k_krt_gqa_paged_prefill_or_tree(
     float l_sum = 0.0f;
 
     auto attend_token = [&] __device__ (int tok_pos) {
+        float log_m = (kv.slot_log_mult != nullptr) ? __ldg(&kv.slot_log_mult[tok_pos]) : 0.0f;
+        if (log_m < -1e29f) return;
         int lp = tok_pos / KRT_PAGE_SIZE;
         int sl = tok_pos - lp * KRT_PAGE_SIZE;
+        if (ring_pages > 0) lp %= ring_pages;
         int pp = __ldg(&block_table[lp]);
         float dot = 0.0f;
         float v_val[D_PER_LANE];
@@ -587,6 +603,7 @@ k_krt_gqa_paged_prefill_or_tree(
         }
         #pragma unroll
         for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xFFFFFFFFu, dot, o);
+        dot += log_m;
         float m_new = fmaxf(m_max, dot);
         float alpha = __expf(m_max - m_new);
         float beta  = __expf(dot - m_new);
@@ -643,7 +660,8 @@ k_krt_gqa_paged_flash_prefill_tc(
     const int32_t*       __restrict__ pos_ids,      // optional [M] (nullptr -> start_pos + m)
     __nv_bfloat16*       __restrict__ out,          // [M, n_q_heads, HEAD_DIM]
     int M, int n_q_heads, int n_kv_heads,
-    int start_pos, int sliding_window, float attn_scale
+    int start_pos, int sliding_window, float attn_scale,
+    int ring_pages = 0
 ) {
     constexpr int BM = 64;
     constexpr int BN = 32; // 2 KV pages of 16 tokens
@@ -701,8 +719,13 @@ k_krt_gqa_paged_flash_prefill_tc(
     // SMEM: s_k[32][HEAD_DIM] (8 KB @ HD=128) + s_vt[HEAD_DIM][36] (9 KB @ HD=128, padded stride -> 0 bank conflicts!)
     __shared__ __nv_bfloat16 s_k[BN][HEAD_DIM];
     __shared__ __nv_bfloat16 s_vt[HEAD_DIM][BN + 4];
+    __shared__ float         s_log_m[BN];
 
     for (int kv_t0 = kv_tile_start; kv_t0 < kv_end_tok; kv_t0 += BN) {
+        if (tid < BN) {
+            int tok_m = kv_t0 + tid;
+            s_log_m[tid] = (kv.slot_log_mult != nullptr && tok_m < kv_end_tok) ? __ldg(&kv.slot_log_mult[tok_m]) : 0.0f;
+        }
         // 1. Collaboratively load 32 tokens (2 KV pages) of K & V into s_k & s_vt!
         //    128 threads = 32 tokens x 4 threads/token -> each thread loads HEAD_DIM/4 contiguous elems!
         {
@@ -712,8 +735,9 @@ k_krt_gqa_paged_flash_prefill_tc(
             const int d0   = sub * ELEMS_T;
             const int tok  = kv_t0 + sl_g;
             if (tok < kv_end_tok) {
-                const int lp   = tok / KRT_PAGE_SIZE;
+                int lp         = tok / KRT_PAGE_SIZE;
                 const int slot = tok - lp * KRT_PAGE_SIZE;
+                if (ring_pages > 0) lp %= ring_pages;
                 const int pp   = __ldg(&block_table[lp]);
                 const size_t tok_idx = ((size_t)pp * (size_t)n_kv_heads + (size_t)kvh) * (size_t)KRT_PAGE_SIZE + (size_t)slot;
                 if constexpr (KV_DTYPE == KRT_KV_BF16) {
@@ -817,20 +841,24 @@ k_krt_gqa_paged_flash_prefill_tc(
             }
         }
 
-        // 3. Causal + Sliding-Window Masking + Online Softmax + Direct P_bf16 Packing!
+        // 3. Causal + Sliding-Window Masking + Optional +log(m_r) Multiplicity Bias + Online Softmax!
         float m_tile0 = -1e30f, m_tile1 = -1e30f;
         #pragma unroll
         for (int nt = 0; nt < 4; ++nt) {
-            int c0 = kv_t0 + nt * 8 + t_id * 2 + 0;
-            int c1 = c0 + 1;
-            bool v00 = (m_r0 < M) && (c0 >= tlo0) && (c0 <= pos0);
-            bool v01 = (m_r0 < M) && (c1 >= tlo0) && (c1 <= pos0);
-            bool v10 = (m_r1 < M) && (c0 >= tlo1) && (c0 <= pos1);
-            bool v11 = (m_r1 < M) && (c1 >= tlo1) && (c1 <= pos1);
-            s_acc[nt][0] = v00 ? (s_acc[nt][0] * attn_scale) : -1e30f;
-            s_acc[nt][1] = v01 ? (s_acc[nt][1] * attn_scale) : -1e30f;
-            s_acc[nt][2] = v10 ? (s_acc[nt][2] * attn_scale) : -1e30f;
-            s_acc[nt][3] = v11 ? (s_acc[nt][3] * attn_scale) : -1e30f;
+            int s0 = nt * 8 + t_id * 2 + 0;
+            int s1 = s0 + 1;
+            int c0 = kv_t0 + s0;
+            int c1 = kv_t0 + s1;
+            float lm0 = s_log_m[s0];
+            float lm1 = s_log_m[s1];
+            bool v00 = (m_r0 < M) && (c0 >= tlo0) && (c0 <= pos0) && (lm0 > -1e29f);
+            bool v01 = (m_r0 < M) && (c1 >= tlo0) && (c1 <= pos0) && (lm1 > -1e29f);
+            bool v10 = (m_r1 < M) && (c0 >= tlo1) && (c0 <= pos1) && (lm0 > -1e29f);
+            bool v11 = (m_r1 < M) && (c1 >= tlo1) && (c1 <= pos1) && (lm1 > -1e29f);
+            s_acc[nt][0] = v00 ? (s_acc[nt][0] * attn_scale + lm0) : -1e30f;
+            s_acc[nt][1] = v01 ? (s_acc[nt][1] * attn_scale + lm1) : -1e30f;
+            s_acc[nt][2] = v10 ? (s_acc[nt][2] * attn_scale + lm0) : -1e30f;
+            s_acc[nt][3] = v11 ? (s_acc[nt][3] * attn_scale + lm1) : -1e30f;
             m_tile0 = fmaxf(m_tile0, fmaxf(s_acc[nt][0], s_acc[nt][1]));
             m_tile1 = fmaxf(m_tile1, fmaxf(s_acc[nt][2], s_acc[nt][3]));
         }
@@ -919,29 +947,29 @@ static inline void krt_dispatch_qknorm_rope_kv_write(
     const int32_t* pos_ids, const int32_t* pos_gpu, const int32_t* kv_slots,
     int M, int n_q_heads, int n_kv_heads, int head_dim,
     float rms_eps, float qk_scale_factor, float rope_theta, int apply_qk_norm,
-    cudaStream_t st
+    cudaStream_t st, int ring_cap = 0
 ) {
     dim3 grid(M, n_q_heads + n_kv_heads, 1);
     switch (kv.kv_dtype) {
         case KRT_KV_BF16:
             k_krt_qknorm_rope_paged_kv_write<KRT_KV_BF16><<<grid, 32, 0, st>>>(
                 Q, K_in, V_in, kv, block_table, pos_ids, pos_gpu, kv_slots,
-                M, n_q_heads, n_kv_heads, head_dim, rms_eps, qk_scale_factor, rope_theta, apply_qk_norm);
+                M, n_q_heads, n_kv_heads, head_dim, rms_eps, qk_scale_factor, rope_theta, apply_qk_norm, ring_cap);
             break;
         case KRT_KV_FP8_E4M3:
             k_krt_qknorm_rope_paged_kv_write<KRT_KV_FP8_E4M3><<<grid, 32, 0, st>>>(
                 Q, K_in, V_in, kv, block_table, pos_ids, pos_gpu, kv_slots,
-                M, n_q_heads, n_kv_heads, head_dim, rms_eps, qk_scale_factor, rope_theta, apply_qk_norm);
+                M, n_q_heads, n_kv_heads, head_dim, rms_eps, qk_scale_factor, rope_theta, apply_qk_norm, ring_cap);
             break;
         case KRT_KV_INT8:
             k_krt_qknorm_rope_paged_kv_write<KRT_KV_INT8><<<grid, 32, 0, st>>>(
                 Q, K_in, V_in, kv, block_table, pos_ids, pos_gpu, kv_slots,
-                M, n_q_heads, n_kv_heads, head_dim, rms_eps, qk_scale_factor, rope_theta, apply_qk_norm);
+                M, n_q_heads, n_kv_heads, head_dim, rms_eps, qk_scale_factor, rope_theta, apply_qk_norm, ring_cap);
             break;
         default:
             k_krt_qknorm_rope_paged_kv_write<KRT_KV_Q4><<<grid, 32, 0, st>>>(
                 Q, K_in, V_in, kv, block_table, pos_ids, pos_gpu, kv_slots,
-                M, n_q_heads, n_kv_heads, head_dim, rms_eps, qk_scale_factor, rope_theta, apply_qk_norm);
+                M, n_q_heads, n_kv_heads, head_dim, rms_eps, qk_scale_factor, rope_theta, apply_qk_norm, ring_cap);
             break;
     }
 }
@@ -949,7 +977,8 @@ static inline void krt_dispatch_qknorm_rope_kv_write(
 #define KRT_DISPATCH_PAGED_DECODE_HD(KVD, HD) do { \
     k_krt_gqa_paged_flash_decode_split<KVD, HD><<<dim3(n_kv_heads, n_splits, 1), 128, 0, st>>>( \
         Q, kv, block_table, cur_len_gpu, active_pages, n_active_gpu, \
-        part_o, part_m, part_l, n_q_heads, n_kv_heads, n_splits, sliding_window, attn_scale, active_stride); \
+        part_o, part_m, part_l, n_q_heads, n_kv_heads, n_splits, sliding_window, attn_scale, active_stride, \
+        active_buf_idx_gpu, ring_pages, cur_len_bias); \
     k_krt_gqa_split_combine<<<n_q_heads, HD, 0, st>>>(part_o, part_m, part_l, out, n_q_heads, n_splits, HD); \
 } while (0)
 
@@ -959,7 +988,8 @@ static inline void krt_dispatch_gqa_paged_decode(
     const int32_t* active_pages, const int32_t* n_active_gpu,
     float* part_o, float* part_m, float* part_l, __nv_bfloat16* out,
     int n_q_heads, int n_kv_heads, int head_dim, int n_splits,
-    int sliding_window, float attn_scale, int active_stride, cudaStream_t st
+    int sliding_window, float attn_scale, int active_stride, cudaStream_t st,
+    const int32_t* active_buf_idx_gpu = nullptr, int ring_pages = 0, int cur_len_bias = 0
 ) {
     if (head_dim == 128) {
         if      (kv.kv_dtype == KRT_KV_BF16)     KRT_DISPATCH_PAGED_DECODE_HD(KRT_KV_BF16, 128);
@@ -983,11 +1013,11 @@ static inline void krt_dispatch_gqa_paged_decode(
     if ((HD) <= 128 && tree_mask == nullptr && M >= 16) { \
         k_krt_gqa_paged_flash_prefill_tc<KVD, ((HD) <= 128 ? (HD) : 128)><<<dim3(n_q_heads, (M + 63) / 64, 1), 128, 0, st>>>( \
             Q, kv, block_table, pos_ids, out, M, n_q_heads, n_kv_heads, \
-            start_pos, sliding_window, attn_scale); \
+            start_pos, sliding_window, attn_scale, ring_pages); \
     } else { \
         k_krt_gqa_paged_prefill_or_tree<KVD, HD><<<dim3(n_q_heads, M, 1), 32, 0, st>>>( \
             Q, kv, block_table, pos_ids, tree_mask, out, M, n_q_heads, n_kv_heads, \
-            prefix_len, start_pos, sliding_window, attn_scale); \
+            prefix_len, start_pos, sliding_window, attn_scale, ring_pages); \
     } \
 } while (0)
 
@@ -995,7 +1025,8 @@ static inline void krt_dispatch_gqa_paged_prefill_or_tree(
     const __nv_bfloat16* Q, KrtLayerKvDesc kv,
     const int32_t* block_table, const int32_t* pos_ids, const uint32_t* tree_mask,
     __nv_bfloat16* out, int M, int n_q_heads, int n_kv_heads, int head_dim,
-    int prefix_len, int start_pos, int sliding_window, float attn_scale, cudaStream_t st
+    int prefix_len, int start_pos, int sliding_window, float attn_scale, cudaStream_t st,
+    int ring_pages = 0
 ) {
     if (head_dim == 128) {
         if      (kv.kv_dtype == KRT_KV_BF16)     KRT_DISPATCH_PAGED_PREFILL_HD(KRT_KV_BF16, 128);
@@ -1013,4 +1044,229 @@ static inline void krt_dispatch_gqa_paged_prefill_or_tree(
         else if (kv.kv_dtype == KRT_KV_INT8)     KRT_DISPATCH_PAGED_PREFILL_HD(KRT_KV_INT8, 256);
         else                                     KRT_DISPATCH_PAGED_PREFILL_HD(KRT_KV_Q4, 256);
     }
+}
+
+// ==============================================================================
+// 5. Kumiko Runtime v3 — Noesis-Halo Working Desk Prefill + Evict/Inject Kernels
+// ==============================================================================
+// Exact Causal Working-Desk Prefill over circular window ring [window_base .. window_base + window_size)
+// with Sink + Recall Bank + exact +log(m_r) multiplicity conservation (O(1) wrap-around masking!).
+// Grid: dim3(n_q_heads, M, 1), Block: 32 threads
+template<int KV_DTYPE, int HEAD_DIM>
+__global__ void __launch_bounds__(32, 4)
+k_krt_gqa_halo_desk_prefill(
+    const __nv_bfloat16* __restrict__ Q,            // [M, n_q_heads, HEAD_DIM]
+    KrtLayerKvDesc                    kv,
+    const int32_t*       __restrict__ block_table,  // [max_pages]
+    __nv_bfloat16*       __restrict__ out,          // [M, n_q_heads, HEAD_DIM]
+    int M, int n_q_heads, int n_kv_heads,
+    int desk_len, int window_base, int window_size, int ring_chunk_start, float attn_scale
+) {
+    constexpr int D_PER_LANE = HEAD_DIM / 32;
+    const int qh = blockIdx.x;
+    const int m  = blockIdx.y;
+    if (qh >= n_q_heads || m >= M) return;
+    const int lane = threadIdx.x;
+    const int kvh  = qh / (n_q_heads / n_kv_heads);
+
+    float q_reg[D_PER_LANE];
+    float o_acc[D_PER_LANE];
+    const __nv_bfloat16* qp = Q + ((size_t)m * n_q_heads + qh) * HEAD_DIM;
+    #pragma unroll
+    for (int i = 0; i < D_PER_LANE; ++i) {
+        q_reg[i] = __bfloat162float(__ldg(&qp[i * 32 + lane])) * attn_scale;
+        o_acc[i] = 0.0f;
+    }
+    float m_max = -1e30f;
+    float l_sum = 0.0f;
+
+    for (int s = 0; s < desk_len; ++s) {
+        float log_m = (kv.slot_log_mult != nullptr) ? __ldg(&kv.slot_log_mult[s]) : 0.0f;
+        if (log_m < -1e29f) continue;
+
+        // Exact O(1) causal check for ring-written chunk [ring_chunk_start .. ring_chunk_start + M) mod window_size
+        if (s >= window_base && window_size > 0) {
+            int ring_s = s - window_base;
+            int off = ring_s - ring_chunk_start;
+            if (off < 0) off += window_size;
+            if (off < M && off > m) continue; // future token in current chunk -> masked!
+        }
+
+        int lp = s / KRT_PAGE_SIZE;
+        int sl = s - lp * KRT_PAGE_SIZE;
+        int pp = __ldg(&block_table[lp]);
+        float dot = 0.0f;
+        float v_val[D_PER_LANE];
+        #pragma unroll
+        for (int i = 0; i < D_PER_LANE; ++i) {
+            int d = i * 32 + lane;
+            float kv_k = krt_kv_load_elem<KV_DTYPE>(kv.k_pool, kv.k_scales, pp, kvh, sl, d, n_kv_heads, HEAD_DIM);
+            v_val[i]   = krt_kv_load_elem<KV_DTYPE>(kv.v_pool, kv.v_scales, pp, kvh, sl, d, n_kv_heads, HEAD_DIM);
+            dot = fmaf(q_reg[i], kv_k, dot);
+        }
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xFFFFFFFFu, dot, o);
+        dot += log_m;
+
+        float m_new = fmaxf(m_max, dot);
+        float alpha = __expf(m_max - m_new);
+        float beta  = __expf(dot - m_new);
+        l_sum = fmaf(l_sum, alpha, beta);
+        #pragma unroll
+        for (int i = 0; i < D_PER_LANE; ++i) o_acc[i] = fmaf(o_acc[i], alpha, beta * v_val[i]);
+        m_max = m_new;
+    }
+
+    float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    __nv_bfloat16* op = out + ((size_t)m * n_q_heads + qh) * HEAD_DIM;
+    #pragma unroll
+    for (int i = 0; i < D_PER_LANE; ++i) {
+        op[i * 32 + lane] = __float2bfloat16_rn(o_acc[i] * inv_l);
+    }
+}
+
+// Extract evicted logical slots `slot_indices[n_ev]` from Paged KV into [n_kv_heads, n_ev, head_dim] FP32
+// for `llama_noesis_halo_ingest_evicted` (supports BF16 / FP8 / INT8 / Q4!).
+// Grid: dim3(n_ev, n_kv_heads, 1), Block: 32 threads
+template<int KV_DTYPE>
+__global__ void k_krt_paged_kv_extract_f32(
+    KrtLayerKvDesc               kv,
+    const int32_t* __restrict__  block_table,
+    const int32_t* __restrict__  slot_indices, // [n_ev] logical KV slot indices
+    float*         __restrict__  out_k_f32,    // [n_kv_heads, n_ev, head_dim]
+    float*         __restrict__  out_v_f32,    // [n_kv_heads, n_ev, head_dim]
+    int n_ev, int n_kv_heads, int head_dim
+) {
+    const int ei  = blockIdx.x;
+    const int kvh = blockIdx.y;
+    const int lane = threadIdx.x;
+    if (ei >= n_ev || kvh >= n_kv_heads) return;
+
+    const int s  = __ldg(&slot_indices[ei]);
+    const int lp = s / KRT_PAGE_SIZE;
+    const int sl = s - lp * KRT_PAGE_SIZE;
+    const int pp = __ldg(&block_table[lp]);
+
+    float* kd = out_k_f32 + ((size_t)kvh * n_ev + ei) * head_dim;
+    float* vd = out_v_f32 + ((size_t)kvh * n_ev + ei) * head_dim;
+    for (int d = lane; d < head_dim; d += 32) {
+        kd[d] = krt_kv_load_elem<KV_DTYPE>(kv.k_pool, kv.k_scales, pp, kvh, sl, d, n_kv_heads, head_dim);
+        vd[d] = krt_kv_load_elem<KV_DTYPE>(kv.v_pool, kv.v_scales, pp, kvh, sl, d, n_kv_heads, head_dim);
+    }
+}
+
+// Inject RoPE-rephased FP32 K/V [n_kv_heads, n_inj, head_dim] from `llama_noesis_halo_gather_blocks_kv`
+// into Paged KV logical slots `slot_indices[n_inj]` (supports BF16 / FP8 / INT8 / Q4!).
+// Grid: dim3(n_inj, n_kv_heads, 1), Block: 32 threads
+template<int KV_DTYPE>
+__global__ void k_krt_paged_kv_inject_f32(
+    const float*   __restrict__  in_k_f32,     // [n_kv_heads, n_inj, head_dim]
+    const float*   __restrict__  in_v_f32,     // [n_kv_heads, n_inj, head_dim]
+    KrtLayerKvDesc               kv,
+    const int32_t* __restrict__  block_table,
+    const int32_t* __restrict__  slot_indices, // [n_inj] logical KV slot indices
+    int n_inj, int n_kv_heads, int head_dim
+) {
+    const int ii   = blockIdx.x;
+    const int kvh  = blockIdx.y;
+    const int lane = threadIdx.x;
+    if (ii >= n_inj || kvh >= n_kv_heads) return;
+
+    const int s  = __ldg(&slot_indices[ii]);
+    const int lp = s / KRT_PAGE_SIZE;
+    const int sl = s - lp * KRT_PAGE_SIZE;
+    const int pp = __ldg(&block_table[lp]);
+
+    __shared__ float s_vec[256];
+    const float* ks = in_k_f32 + ((size_t)kvh * n_inj + ii) * head_dim;
+    for (int d = lane; d < head_dim; d += 32) s_vec[d] = __ldg(&ks[d]);
+    __syncwarp();
+    krt_kv_write_vec_warp<KV_DTYPE>(s_vec, kv.k_pool, kv.k_scales, pp, kvh, sl, n_kv_heads, head_dim, lane);
+    __syncwarp();
+
+    const float* vs = in_v_f32 + ((size_t)kvh * n_inj + ii) * head_dim;
+    for (int d = lane; d < head_dim; d += 32) s_vec[d] = __ldg(&vs[d]);
+    __syncwarp();
+    krt_kv_write_vec_warp<KV_DTYPE>(s_vec, kv.v_pool, kv.v_scales, pp, kvh, sl, n_kv_heads, head_dim, lane);
+}
+
+// Compute GQA-group-averaged query [M, n_kv_heads, head_dim] FP32 for Noesis-Halo Tier-3 TBCR routing
+// Grid: dim3(M, n_kv_heads, 1), Block: 128 threads
+__global__ void k_krt_gqa_query_mean_f32(
+    const __nv_bfloat16* __restrict__ Q,          // [M, n_q_heads, head_dim]
+    float*               __restrict__ out_q_mean, // [M, n_kv_heads, head_dim]
+    int M, int n_q_heads, int n_kv_heads, int head_dim
+) {
+    const int m   = blockIdx.x;
+    const int kvh = blockIdx.y;
+    const int tid = threadIdx.x;
+    if (m >= M || kvh >= n_kv_heads) return;
+    const int gqa_ratio = n_q_heads / n_kv_heads;
+    const float inv = 1.0f / (float)gqa_ratio;
+    float* dst = out_q_mean + ((size_t)m * n_kv_heads + kvh) * head_dim;
+    for (int d = tid; d < head_dim; d += blockDim.x) {
+        float acc = 0.0f;
+        for (int r = 0; r < gqa_ratio; ++r) {
+            int qh = kvh * gqa_ratio + r;
+            acc += __bfloat162float(__ldg(&Q[((size_t)m * n_q_heads + qh) * head_dim + d]));
+        }
+        dst[d] = acc * inv;
+    }
+}
+
+static inline void krt_dispatch_paged_kv_extract_f32(
+    KrtLayerKvDesc kv, const int32_t* block_table, const int32_t* slot_indices,
+    float* out_k_f32, float* out_v_f32, int n_ev, int n_kv_heads, int head_dim, cudaStream_t st
+) {
+    if (n_ev <= 0) return;
+    dim3 grid(n_ev, n_kv_heads, 1);
+    switch (kv.kv_dtype) {
+        case KRT_KV_BF16:     k_krt_paged_kv_extract_f32<KRT_KV_BF16><<<grid, 32, 0, st>>>(kv, block_table, slot_indices, out_k_f32, out_v_f32, n_ev, n_kv_heads, head_dim); break;
+        case KRT_KV_FP8_E4M3: k_krt_paged_kv_extract_f32<KRT_KV_FP8_E4M3><<<grid, 32, 0, st>>>(kv, block_table, slot_indices, out_k_f32, out_v_f32, n_ev, n_kv_heads, head_dim); break;
+        case KRT_KV_INT8:     k_krt_paged_kv_extract_f32<KRT_KV_INT8><<<grid, 32, 0, st>>>(kv, block_table, slot_indices, out_k_f32, out_v_f32, n_ev, n_kv_heads, head_dim); break;
+        default:              k_krt_paged_kv_extract_f32<KRT_KV_Q4><<<grid, 32, 0, st>>>(kv, block_table, slot_indices, out_k_f32, out_v_f32, n_ev, n_kv_heads, head_dim); break;
+    }
+}
+
+static inline void krt_dispatch_paged_kv_inject_f32(
+    const float* in_k_f32, const float* in_v_f32, KrtLayerKvDesc kv,
+    const int32_t* block_table, const int32_t* slot_indices,
+    int n_inj, int n_kv_heads, int head_dim, cudaStream_t st
+) {
+    if (n_inj <= 0) return;
+    dim3 grid(n_inj, n_kv_heads, 1);
+    switch (kv.kv_dtype) {
+        case KRT_KV_BF16:     k_krt_paged_kv_inject_f32<KRT_KV_BF16><<<grid, 32, 0, st>>>(in_k_f32, in_v_f32, kv, block_table, slot_indices, n_inj, n_kv_heads, head_dim); break;
+        case KRT_KV_FP8_E4M3: k_krt_paged_kv_inject_f32<KRT_KV_FP8_E4M3><<<grid, 32, 0, st>>>(in_k_f32, in_v_f32, kv, block_table, slot_indices, n_inj, n_kv_heads, head_dim); break;
+        case KRT_KV_INT8:     k_krt_paged_kv_inject_f32<KRT_KV_INT8><<<grid, 32, 0, st>>>(in_k_f32, in_v_f32, kv, block_table, slot_indices, n_inj, n_kv_heads, head_dim); break;
+        default:              k_krt_paged_kv_inject_f32<KRT_KV_Q4><<<grid, 32, 0, st>>>(in_k_f32, in_v_f32, kv, block_table, slot_indices, n_inj, n_kv_heads, head_dim); break;
+    }
+}
+
+static inline void krt_dispatch_gqa_halo_desk_prefill(
+    const __nv_bfloat16* Q, KrtLayerKvDesc kv, const int32_t* block_table,
+    __nv_bfloat16* out, int M, int n_q_heads, int n_kv_heads, int head_dim,
+    int desk_len, int window_base, int window_size, int ring_chunk_start, float attn_scale, cudaStream_t st
+) {
+    dim3 grid(n_q_heads, M, 1);
+    #define KRT_HALO_DESK_CASE(KVD, HD) \
+        k_krt_gqa_halo_desk_prefill<KVD, HD><<<grid, 32, 0, st>>>( \
+            Q, kv, block_table, out, M, n_q_heads, n_kv_heads, desk_len, window_base, window_size, ring_chunk_start, attn_scale)
+    if (head_dim == 128) {
+        if      (kv.kv_dtype == KRT_KV_BF16)     KRT_HALO_DESK_CASE(KRT_KV_BF16, 128);
+        else if (kv.kv_dtype == KRT_KV_FP8_E4M3) KRT_HALO_DESK_CASE(KRT_KV_FP8_E4M3, 128);
+        else if (kv.kv_dtype == KRT_KV_INT8)     KRT_HALO_DESK_CASE(KRT_KV_INT8, 128);
+        else                                     KRT_HALO_DESK_CASE(KRT_KV_Q4, 128);
+    } else if (head_dim == 64) {
+        if      (kv.kv_dtype == KRT_KV_BF16)     KRT_HALO_DESK_CASE(KRT_KV_BF16, 64);
+        else if (kv.kv_dtype == KRT_KV_FP8_E4M3) KRT_HALO_DESK_CASE(KRT_KV_FP8_E4M3, 64);
+        else if (kv.kv_dtype == KRT_KV_INT8)     KRT_HALO_DESK_CASE(KRT_KV_INT8, 64);
+        else                                     KRT_HALO_DESK_CASE(KRT_KV_Q4, 64);
+    } else {
+        if      (kv.kv_dtype == KRT_KV_BF16)     KRT_HALO_DESK_CASE(KRT_KV_BF16, 256);
+        else if (kv.kv_dtype == KRT_KV_FP8_E4M3) KRT_HALO_DESK_CASE(KRT_KV_FP8_E4M3, 256);
+        else if (kv.kv_dtype == KRT_KV_INT8)     KRT_HALO_DESK_CASE(KRT_KV_INT8, 256);
+        else                                     KRT_HALO_DESK_CASE(KRT_KV_Q4, 256);
+    }
+    #undef KRT_HALO_DESK_CASE
 }

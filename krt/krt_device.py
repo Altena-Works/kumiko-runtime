@@ -115,6 +115,7 @@ class KrtLayerKvDescC(ctypes.Structure):
         ("page_aabbs", ctypes.c_void_p),
         ("kv_dtype", ctypes.c_int),
         ("max_pages", ctypes.c_int),
+        ("slot_log_mult", ctypes.c_void_p),
     ]
 
 
@@ -284,6 +285,56 @@ def load_krt_cuda_lib() -> ctypes.CDLL:
         lib.krt_engine_set_lut_mode.argtypes = [vp, ci, ci]
         lib.krt_engine_decode_step.argtypes = [vp, vp, vp, vp, vp, vp, vp, vp]
         lib.krt_engine_forward_batch.argtypes = [vp, vp, ci, vp, vp, vp, vp, ci, ci, vp, ci, vp]
+
+    # v3 exports (Noesis-Halo, Unified Spatial Index Engine, MoE & Looped Topology)
+    if hasattr(lib, "krt_engine_decode_step_v3"):
+        lib.krt_engine_set_v3_taps.argtypes = [vp, ci, ci]
+        lib.krt_engine_set_v3_taps.restype = ci
+        lib.krt_engine_get_tap_ptrs.argtypes = [vp, ctypes.POINTER(vp), ctypes.POINTER(vp)]
+        lib.krt_engine_get_tap_ptrs.restype = ci
+        lib.krt_engine_set_layer_v3_meta.argtypes = [vp, ci, ci, ci]
+        lib.krt_engine_set_layer_v3_meta.restype = ci
+        if hasattr(lib, "krt_engine_set_swa_ring_cap"):
+            lib.krt_engine_set_swa_ring_cap.argtypes = [vp, ci]
+            lib.krt_engine_set_swa_ring_cap.restype = ci
+        if hasattr(lib, "krt_engine_forward_batch_v3"):
+            lib.krt_engine_forward_batch_v3.argtypes = [
+                vp, vp, ci, vp, vp, vp, vp, ci, ci, ci, ci, ci, ci, vp, ci, vp,
+            ]
+        lib.krt_engine_decode_step_v3.argtypes = [vp, vp, vp, vp, vp, vp, vp, vp, vp, ci, vp, vp, vp]
+
+        lib.launch_krt_gqa_paged_decode_v3.argtypes = [
+            vp, vp, vp, vp, vp, vp, vp, vp, ci, ci, vp, vp, vp, vp, vp, vp, vp, vp, vp, ci, ci, ci, ci, ci, cf, ci, vp,
+        ]
+        lib.launch_krt_gqa_paged_prefill_v3.argtypes = [
+            vp, vp, vp, vp, vp, vp, ci, ci, vp, vp, vp, vp, ci, ci, ci, ci, ci, ci, ci, cf, vp,
+        ]
+        lib.launch_krt_gqa_halo_desk_prefill.argtypes = [
+            vp, vp, vp, vp, vp, vp, ci, ci, vp, vp, ci, ci, ci, ci, ci, ci, ci, ci, cf, vp,
+        ]
+        lib.launch_krt_paged_kv_extract_f32.argtypes = [
+            vp, vp, vp, vp, ci, ci, vp, vp, vp, vp, ci, ci, ci, vp,
+        ]
+        lib.launch_krt_paged_kv_inject_f32.argtypes = [
+            vp, vp, vp, vp, vp, vp, ci, ci, vp, vp, ci, ci, ci, vp,
+        ]
+        lib.launch_krt_gqa_query_mean_f32.argtypes = [vp, vp, ci, ci, ci, ci, vp]
+
+        lib.launch_krt_idx_project_4x3d_f16.argtypes = [vp, vp, ci, ci, vp]
+        lib.launch_krt_idx_ivf_query.argtypes = [
+            vp, vp, vp, vp, vp, vp, vp, vp, vp, vp, vp, ci, ci, ci, ci, ci, vp,
+        ]
+        lib.launch_krt_idx_prefix_interval_match.argtypes = [
+            vp, vp, vp, vp, vp, vp, vp, vp, vp, vp, ci, ci, vp,
+        ]
+        lib.launch_krt_build_macro_centroids.argtypes = [vp, vp, vp, ci, ci, ci, vp]
+        lib.launch_krt_sparse_kv_prune_2stage_128d.argtypes = [
+            vp, vp, vp, vp, vp, vp, vp, vp, vp, vp, vp, vp, ci, ci, ci, ci, ci, ci, ci, ci, vp,
+        ]
+        lib.launch_krt_double_buf_swap.argtypes = [vp, vp]
+        lib.launch_krt_spatial_3d_radius_query.argtypes = [vp, vp, vp, vp, vp, ci, ci, ci, vp]
+        lib.launch_krt_moe_router_topk_f32.argtypes = [vp, vp, vp, ci, ci, ci, ci, ci, vp]
+        lib.launch_krt_moe_weighted_combine_bf16.argtypes = [vp, vp, vp, vp, ci, ci, ci, vp]
 
     _KRT_CUDA_LIB = lib
     return lib

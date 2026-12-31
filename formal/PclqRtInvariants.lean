@@ -367,6 +367,97 @@ theorem q4_offset_dot_identity (qi : Fin 15) (x : Int) :
     congr 1
     omega
 
+-- =============================================================================
+-- 8. v3 Noesis-Halo Strict O(1) Working Desk, Ring Slot, Multiplicity & Async Double Buffer
+-- =============================================================================
+
+/-- Theorem 11: Strict O(1) Tier-0 Working Desk Partitioning.
+    Given `sink_len <= recall_base`, `window_base = recall_base + recall_slots`,
+    and `desk_cap = window_base + window_size`, the three desk partitions
+    (Sink `[0, sink_len)`, Recall `[recall_base, window_base)`, and
+    Circular Window `[window_base, desk_cap)`) are pairwise disjoint and every
+    valid slot stays strictly below `desk_cap`, independent of stream length `T`. -/
+theorem halo_working_desk_o1_bound
+    (sink_len recall_base recall_slots window_size s_sink s_rec s_win : Nat)
+    (h_align : sink_len ≤ recall_base)
+    (h_sink : s_sink < sink_len)
+    (h_rec_lo : recall_base ≤ s_rec)
+    (h_rec_hi : s_rec < recall_base + recall_slots)
+    (h_win_lo : recall_base + recall_slots ≤ s_win)
+    (h_win_hi : s_win < recall_base + recall_slots + window_size) :
+    let desk_cap := recall_base + recall_slots + window_size
+    s_sink < s_rec ∧ s_rec < s_win ∧ s_sink < desk_cap ∧ s_rec < desk_cap ∧ s_win < desk_cap := by
+  dsimp only
+  omega
+
+/-- Theorem 12: Circular Window Ring Write Slot Exactness & Boundedness.
+    For any monotonic token position `t >= sink_len` and `window_size > 0`,
+    `slot = window_base + ((t - sink_len) % window_size)` stays strictly inside
+    `[window_base, window_base + window_size)` for all `t ∈ Nat`. -/
+theorem halo_ring_write_slot_exact
+    (sink_len window_base window_size t : Nat)
+    (hW : 0 < window_size) :
+    let slot := window_base + ((t - sink_len) % window_size)
+    window_base ≤ slot ∧ slot < window_base + window_size := by
+  dsimp only
+  have hmod : (t - sink_len) % window_size < window_size := Nat.mod_lt (t - sink_len) hW
+  omega
+
+/-- Helper: repeated addition `repSum m x = x + x + ... + x` (`m` copies). -/
+def repSum : Nat → Int → Int
+  | 0, _     => 0
+  | k + 1, x => repSum k x + x
+
+/-- Theorem 13: Exact Multiplicity Weighting Identity (`+log(m)` Conservation).
+    Repeating a key/value unnormalized weight `w` and numerator `w * v` exactly `m`
+    times in attention (`repSum m w` and `repSum m (w * v)`) equals storing one
+    representative with weight `m * w` (corresponding to shifting its pre-softmax
+    logit by `+log(m)`). -/
+theorem halo_multiplicity_conservation (m : Nat) (w v : Int) :
+    repSum m w = (m : Int) * w ∧ repSum m (w * v) = ((m : Int) * w) * v := by
+  have hrep : ∀ (n : Nat) (x : Int), repSum n x = (n : Int) * x := by
+    intro n x
+    induction n with
+    | zero => simp [repSum]
+    | succ k ih =>
+      simp only [repSum, ih]
+      have hcast : ((k + 1 : Nat) : Int) = (k : Int) + 1 := by omega
+      rw [hcast, Int.add_mul, Int.one_mul]
+  constructor
+  · exact hrep m w
+  · rw [hrep m (w * v), Int.mul_assoc]
+
+/-- Theorem 14: Async Spatial Index Double-Buffer Race-Freedom.
+    For any swap counter `idx : Nat`, the reader slot `active = idx % 2` and the
+    side-stream writer slot `write = (idx + 1) % 2` are strictly in `{0, 1}` and
+    disjoint (`active ≠ write`), and swapping advances `active` to `write`. -/
+theorem spatial_index_double_buffer_race_free (idx : Nat) :
+    let active := idx % 2
+    let write  := (idx + 1) % 2
+    active < 2 ∧ write < 2 ∧ active ≠ write ∧ (idx + 1) % 2 = write := by
+  dsimp only
+  omega
+
+/-- Theorem 15: Exact Collision-Free SWA Circular Ring for Hybrid Models.
+    When an SWA layer uses circular ring capacity `C >= W + M` (`C > 0`), any two
+    distinct tokens `t1 < t2` simultaneously live across the active sliding window
+    and current prefill chunk (`t2 - t1 < C`) map to strictly distinct ring slots
+    (`t1 % C ≠ t2 % C`), guaranteeing zero overwrite collision for all `t ∈ Nat`. -/
+theorem swa_ring_no_collision (C t1 t2 : Nat) (_hC : 0 < C)
+    (hlt : t1 < t2) (hspan : t2 - t1 < C) :
+    t1 % C ≠ t2 % C := by
+  intro heq
+  have h1 := Nat.div_add_mod t1 C
+  have h2 := Nat.div_add_mod t2 C
+  cases Nat.lt_or_ge (t1 / C) (t2 / C) with
+  | inl hq =>
+    have hm := Nat.mul_le_mul_left C hq
+    rw [Nat.mul_succ] at hm
+    omega
+  | inr hge =>
+    have hm := Nat.mul_le_mul_left C hge
+    omega
+
 end PclqRtV1
 
 -- Explicit Axiom Audit (must contain ONLY standard Lean kernel axioms)
@@ -380,3 +471,8 @@ end PclqRtV1
 #print axioms PclqRtV1.barrett_fastdiv_exact
 #print axioms PclqRtV1.paged_kv_swa_window_bounds
 #print axioms PclqRtV1.q4_offset_dot_identity
+#print axioms PclqRtV1.halo_working_desk_o1_bound
+#print axioms PclqRtV1.halo_ring_write_slot_exact
+#print axioms PclqRtV1.halo_multiplicity_conservation
+#print axioms PclqRtV1.spatial_index_double_buffer_race_free
+#print axioms PclqRtV1.swa_ring_no_collision

@@ -27,4 +27,23 @@ echo "[2/2] Building libkrt_cuda.so (${GENCODE_FLAGS})..."
   -o "${ROOT}/build/libkrt_cuda.so" \
   "${ROOT}/csrc/krt_kernels.cu"
 
-echo "[BUILD OK] Kumiko Runtime (krt) v2 artifacts written to ${ROOT}/build/"
+if [[ -n "${NOESIS_HALO_DIR:-}" ]]; then
+  NH_CPP=""
+  NH_INC=""
+  if [[ -f "${NOESIS_HALO_DIR}/cpp/src/llama-noesis-halo.cpp" ]]; then
+    NH_CPP="${NOESIS_HALO_DIR}/cpp/src/llama-noesis-halo.cpp"
+    NH_INC="${NOESIS_HALO_DIR}/cpp/include"
+  elif [[ -f "${NOESIS_HALO_DIR}/src/llama-noesis-halo.cpp" ]]; then
+    NH_CPP="${NOESIS_HALO_DIR}/src/llama-noesis-halo.cpp"
+    NH_INC="${NOESIS_HALO_DIR}/include"
+  fi
+  if [[ -n "${NH_CPP}" ]]; then
+    echo "[3/3] Building optional libnoesis_halo.so (v2/v3) from ${NOESIS_HALO_DIR}..."
+    "${CXX}" -O3 -fopenmp -std=c++17 -shared -fPIC -DLLAMA_SHARED -DLLAMA_BUILD \
+      -I"${NH_INC}" \
+      -o "${ROOT}/build/libnoesis_halo.so" \
+      "${NH_CPP}"
+  fi
+fi
+
+echo "[BUILD OK] Kumiko Runtime (krt) v3 artifacts written to ${ROOT}/build/"

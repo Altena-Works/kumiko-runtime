@@ -139,4 +139,5 @@ class PagedKvCache:
             page_aabbs=pa.data_ptr() if pa is not None else 0,
             kv_dtype=self.kv_dtype_id,
             max_pages=self.max_pages,
+            slot_log_mult=0,
         )

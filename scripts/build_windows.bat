@@ -45,4 +45,16 @@ echo [2/2] Building krt_cuda.dll (%KRT_GENCODE%)...
 "%NVCC%" -O3 --use_fast_math --extended-lambda -std=c++17 %KRT_GENCODE% --shared --ptxas-options=-v -I"%ROOT%\csrc" -o "%ROOT%\build\krt_cuda.dll" "%ROOT%\csrc\krt_kernels.cu"
 if %errorlevel% neq 0 exit /b %errorlevel%
 
-echo [BUILD OK] Kumiko Runtime (krt) v2 artifacts written to %ROOT%\build\
+if defined NOESIS_HALO_DIR (
+    if exist "%NOESIS_HALO_DIR%\cpp\src\llama-noesis-halo.cpp" (
+        echo [3/3] Building optional noesis_halo.dll v3 from %NOESIS_HALO_DIR%...
+        cl /nologo /O2 /openmp /std:c++17 /LD /EHsc /DLLAMA_SHARED /DLLAMA_BUILD /I"%NOESIS_HALO_DIR%\cpp\include" /Fo:"%ROOT%\build\llama-noesis-halo.obj" /Fe:"%ROOT%\build\noesis_halo.dll" "%NOESIS_HALO_DIR%\cpp\src\llama-noesis-halo.cpp"
+        if %errorlevel% neq 0 exit /b %errorlevel%
+    ) else if exist "%NOESIS_HALO_DIR%\src\llama-noesis-halo.cpp" (
+        echo [3/3] Building optional noesis_halo.dll from %NOESIS_HALO_DIR%...
+        cl /nologo /O2 /openmp /std:c++17 /LD /EHsc /DLLAMA_SHARED /DLLAMA_BUILD /I"%NOESIS_HALO_DIR%\include" /Fo:"%ROOT%\build\llama-noesis-halo.obj" /Fe:"%ROOT%\build\noesis_halo.dll" "%NOESIS_HALO_DIR%\src\llama-noesis-halo.cpp"
+        if %errorlevel% neq 0 exit /b %errorlevel%
+    )
+)
+
+echo [BUILD OK] Kumiko Runtime (krt) v3 artifacts written to %ROOT%\build\

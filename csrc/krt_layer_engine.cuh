@@ -129,6 +129,15 @@ struct KrtEngine {
     int32_t*       d_n_act      = nullptr; // sparse KV active page counts
     int            max_m        = 512;
     int            max_pages_sp = 8192;
+
+    // v3 Noesis-Halo & Topology extensions (zero overhead when inactive)
+    int            tap_layer_idx         = -1; // e.g. int(0.7 * n_layers) for Noesis-Halo semantic hidden tap
+    int            last_global_layer_idx = -1; // captures GQA-mean query [M, n_kv_heads, head_dim] FP32
+    int            swa_ring_cap          = 0;  // >0 enables O(1) circular ring for SWA layers (multiple of KRT_PAGE_SIZE)
+    __nv_bfloat16* d_tap_hidden          = nullptr; // [max_m, hidden_size]
+    float*         d_tap_query_q         = nullptr; // [max_m, n_kv_heads, head_dim]
+    std::vector<int> layer_kv_mode;                 // 0=FULL_OT, 1=NOESIS_HALO_O1, 2=SWA_RING_O1
+    std::vector<int> layer_loop_group;              // >=0 identifies shared-weight Looped Transformer group
 };
 
 static inline void krt_proj_run_single_m1(
@@ -379,6 +388,8 @@ KRT_EXPORT void* krt_engine_create(const KrtEngineConfig* cfg_in, int max_m) {
     if (eng->cfg.ctas_per_sm <= 0) eng->cfg.ctas_per_sm = eng->prof.m1_ctas_per_sm;
     if (eng->cfg.kv_n_splits <= 0) eng->cfg.kv_n_splits = 8;
     eng->layers.resize((size_t)eng->cfg.n_layers);
+    eng->layer_kv_mode.assign((size_t)eng->cfg.n_layers, 0);
+    eng->layer_loop_group.assign((size_t)eng->cfg.n_layers, -1);
 
     const size_t M = (size_t)eng->max_m;
     const size_t H = (size_t)eng->cfg.hidden_size;
@@ -416,6 +427,8 @@ KRT_EXPORT void* krt_engine_create(const KrtEngineConfig* cfg_in, int max_m) {
     cudaMalloc(&eng->d_lm_xq,      M * H * sizeof(int8_t));
     cudaMalloc(&eng->d_lm_xsc,     M * sizeof(float));
     cudaMalloc(&eng->d_lm_gsum,    M * (H / 64) * sizeof(int32_t));
+    cudaMalloc(&eng->d_tap_hidden,  M * H  * sizeof(__nv_bfloat16));
+    cudaMalloc(&eng->d_tap_query_q, M * KD * sizeof(float));
     if (eng->cfg.sparse_topk_pages > 0) {
         cudaMalloc(&eng->d_page_sc,   (size_t)eng->cfg.n_kv_heads * eng->max_pages_sp * sizeof(float));
         cudaMalloc(&eng->d_act_pages, (size_t)eng->cfg.n_kv_heads * eng->cfg.sparse_topk_pages * sizeof(int32_t));
@@ -434,6 +447,8 @@ KRT_EXPORT void krt_engine_destroy(void* handle) {
     cudaFree(eng->d_sk_partials); cudaFree(eng->d_sk_done); cudaFree(eng->d_w_unpack); cudaFree(eng->d_tile_sc);
     cudaFree(eng->d_part_o); cudaFree(eng->d_part_m); cudaFree(eng->d_part_l);
     cudaFree(eng->d_lm_xq); cudaFree(eng->d_lm_xsc); cudaFree(eng->d_lm_gsum);
+    if (eng->d_tap_hidden) cudaFree(eng->d_tap_hidden);
+    if (eng->d_tap_query_q) cudaFree(eng->d_tap_query_q);
     if (eng->d_page_sc) cudaFree(eng->d_page_sc);
     if (eng->d_act_pages) cudaFree(eng->d_act_pages);
     if (eng->d_n_act) cudaFree(eng->d_n_act);
@@ -465,20 +480,54 @@ KRT_EXPORT void krt_engine_set_lut_mode(void* handle, int lut_mode, int ctas_per
     if (ctas_per_sm > 0) eng->cfg.ctas_per_sm = ctas_per_sm;
 }
 
-// Pure C++/CUDA M=1 Decode Step (ALL L layers + final_norm + lm_head + optional GPU argmax)
-// 100% CUDA Graph capturable, ZERO PyTorch ops, ZERO dense attention mask!
-KRT_EXPORT void krt_engine_decode_step(
-    void*          handle,
-    const void*    emb_in_bf16,    // [1, hidden_size]
-    const int32_t* block_table,    // [max_pages]
-    const int32_t* pos_gpu,        // [1] current token write position (0-based)
-    const int32_t* cur_len_gpu,    // [1] total valid KV length = pos + 1
-    float*         out_logits_f32, // [vocab_size] (optional if lm_head unset)
-    int32_t*       out_tok_i32,    // [1] optional GPU argmax output
-    void*          stream
-) {
+KRT_EXPORT int krt_engine_set_v3_taps(void* handle, int tap_layer_idx, int last_global_layer_idx) {
+    if (!handle) return -1;
     KrtEngine* eng = (KrtEngine*)handle;
-    cudaStream_t st = (cudaStream_t)stream;
+    eng->tap_layer_idx = tap_layer_idx;
+    eng->last_global_layer_idx = last_global_layer_idx;
+    return 0;
+}
+
+KRT_EXPORT int krt_engine_get_tap_ptrs(void* handle, void** out_tap_hidden_bf16, void** out_tap_query_q_f32) {
+    if (!handle) return -1;
+    KrtEngine* eng = (KrtEngine*)handle;
+    if (out_tap_hidden_bf16) *out_tap_hidden_bf16 = (void*)eng->d_tap_hidden;
+    if (out_tap_query_q_f32) *out_tap_query_q_f32 = (void*)eng->d_tap_query_q;
+    return 0;
+}
+
+KRT_EXPORT int krt_engine_set_layer_v3_meta(void* handle, int layer_idx, int kv_mode, int loop_group_id) {
+    if (!handle) return -1;
+    KrtEngine* eng = (KrtEngine*)handle;
+    if (layer_idx < 0 || layer_idx >= eng->cfg.n_layers) return -2;
+    eng->layer_kv_mode[(size_t)layer_idx] = kv_mode;
+    eng->layer_loop_group[(size_t)layer_idx] = loop_group_id;
+    return 0;
+}
+
+KRT_EXPORT int krt_engine_set_swa_ring_cap(void* handle, int swa_ring_cap) {
+    if (!handle) return -1;
+    KrtEngine* eng = (KrtEngine*)handle;
+    eng->swa_ring_cap = swa_ring_cap;
+    return 0;
+}
+
+// Internal unified M=1 decode implementation supporting both v2 and v3 (Halo ring slot + async double-buffered candidates + semantic taps)
+static inline void krt_engine_decode_step_impl(
+    KrtEngine*     eng,
+    const void*    emb_in_bf16,        // [1, hidden_size]
+    const int32_t* block_table,        // [max_pages]
+    const int32_t* pos_gpu,            // [1] monotonic RoPE position (0-based)
+    const int32_t* cur_len_gpu,        // [1] valid KV span (Option 1: pos+1; Halo: desk_len)
+    const int32_t* kv_write_slot_gpu,  // optional [1] explicit KV write slot (Halo circular ring; nullptr = pos_gpu)
+    const int32_t* ext_cand_pages_dbl, // optional [2, n_kv_heads, ext_cand_stride] async double-buffered active pages
+    const int32_t* ext_cand_n_dbl,     // optional [2, n_kv_heads]
+    const int32_t* ext_cand_buf_idx,   // optional [1] active buffer selector (0 or 1, swapped atomically on side stream!)
+    int            ext_cand_stride,
+    float*         out_logits_f32,
+    int32_t*       out_tok_i32,
+    cudaStream_t   st
+) {
     const KrtEngineConfig& c = eng->cfg;
     const int H = c.hidden_size;
 
@@ -492,7 +541,6 @@ KRT_EXPORT void krt_engine_decode_step(
         cudaMemcpyAsync(res_cur, emb_in_bf16, (size_t)H * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, st);
     }
 
-    // Layer 0 Pre-Attn RMSNorm + Q/K/V/(AttnGate) Multi Q_L + INT8 (layers 1..L-1 fuse this with prev layer's down_proj postnorm+res!)
     if (c.n_layers > 0) {
         const KrtLayerDesc& ly0 = eng->layers[0];
         const int n_qkv0 = ly0.has_attn_gate ? 4 : 3;
@@ -529,16 +577,36 @@ KRT_EXPORT void krt_engine_decode_step(
         __nv_bfloat16* qkv_ys[4] = {eng->d_q, eng->d_k, eng->d_v, eng->d_agate};
         krt_proj_run_multi_m1(eng, n_qkv, qkv_ps, eng->d_xq_multi, eng->d_sc_multi, qkv_ys, st);
 
-        // 2. Fused QK-Norm + qk_scale + RoPE + Paged KV Write (+ Page Centroid/AABB)
+        // 2. Fused QK-Norm + qk_scale + RoPE + Paged KV Write (kv_mode=1: Halo ring slot; kv_mode=2: SWA circular ring!)
+        const int kv_mode = eng->layer_kv_mode[(size_t)li];
+        const int32_t* kv_slot_ptr = (kv_mode == 1) ? kv_write_slot_gpu : nullptr;
+        const int swa_rcap   = (kv_mode == 2) ? eng->swa_ring_cap : 0;
+        const int swa_rpages = (swa_rcap > 0) ? (swa_rcap / KRT_PAGE_SIZE) : 0;
+        const int32_t* dec_len_ptr = (kv_mode == 2) ? pos_gpu : cur_len_gpu;
+        const int dec_len_bias     = (kv_mode == 2) ? 1 : 0;
+        const int dec_sw           = (kv_mode == 1) ? 0 : ly.sliding_window;
         krt_dispatch_qknorm_rope_kv_write(
-            eng->d_q, eng->d_k, eng->d_v, ly.kv, block_table, nullptr, pos_gpu, nullptr,
+            eng->d_q, eng->d_k, eng->d_v, ly.kv, block_table, nullptr, pos_gpu, kv_slot_ptr,
             1, c.n_q_heads, c.n_kv_heads, c.head_dim,
-            c.rms_norm_eps, ly.has_qk_norm ? c.qk_scale_factor : 1.0f, ly.rope_theta, ly.has_qk_norm, st);
+            c.rms_norm_eps, ly.has_qk_norm ? c.qk_scale_factor : 1.0f, ly.rope_theta, ly.has_qk_norm, st, swa_rcap);
 
-        // 3. Optional Long-Context Sparse KV Page Pruner (Option 1: full O(T) KV intact!)
+        // Optional v3 zero-copy query tap on last global attention layer for Noesis-Halo TBCR
+        if (li == eng->last_global_layer_idx && eng->d_tap_query_q != nullptr) {
+            k_krt_gqa_query_mean_f32<<<dim3(1, c.n_kv_heads, 1), 128, 0, st>>>(
+                eng->d_q, eng->d_tap_query_q, 1, c.n_q_heads, c.n_kv_heads, c.head_dim);
+        }
+
+        // 3. Optional Long-Context Sparse KV Page Pruner (sync inline OR v3 async double-buffered candidates!)
         const int32_t* act_pages_ptr = nullptr;
         const int32_t* n_act_ptr = nullptr;
-        if (c.sparse_topk_pages > 0 && ly.kv.page_centroids != nullptr && ly.sliding_window == 0) {
+        const int32_t* buf_idx_ptr = nullptr;
+        int act_stride = c.sparse_topk_pages;
+        if (ext_cand_pages_dbl != nullptr && ext_cand_n_dbl != nullptr && ly.sliding_window == 0 && kv_mode == 0) {
+            act_pages_ptr = ext_cand_pages_dbl;
+            n_act_ptr     = ext_cand_n_dbl;
+            buf_idx_ptr   = ext_cand_buf_idx;
+            act_stride    = ext_cand_stride;
+        } else if (c.sparse_topk_pages > 0 && ly.kv.page_centroids != nullptr && ly.sliding_window == 0 && kv_mode == 0) {
             k_krt_sparse_kv_prune_pages<<<c.n_kv_heads, 256, 0, st>>>(
                 eng->d_q, ly.kv.page_centroids, ly.kv.page_aabbs, block_table, cur_len_gpu,
                 eng->d_page_sc, eng->d_act_pages, eng->d_n_act,
@@ -549,23 +617,22 @@ KRT_EXPORT void krt_engine_decode_step(
         }
 
         // 4. 16:1 GQA-Grouped Split-KV Paged Flash Decode + Fused Combine & Sigmoid(AttnGate) & Q_L(o_proj)!
-        //    (Eliminates d_attn_out DRAM round-trip + 52 kernel launches/tok when po.K fits in FP32 SMEM!)
         if ((size_t)po.K * sizeof(float) <= (size_t)eng->prof.max_smem_optin) {
             if (c.head_dim == 128) {
-                if      (ly.kv.kv_dtype == KRT_KV_BF16)     k_krt_gqa_paged_flash_decode_split<KRT_KV_BF16, 128><<<dim3(c.n_kv_heads, c.kv_n_splits, 1), 128, 0, st>>>(eng->d_q, ly.kv, block_table, cur_len_gpu, act_pages_ptr, n_act_ptr, eng->d_part_o, eng->d_part_m, eng->d_part_l, c.n_q_heads, c.n_kv_heads, c.kv_n_splits, ly.sliding_window, c.attn_scale, c.sparse_topk_pages);
-                else if (ly.kv.kv_dtype == KRT_KV_FP8_E4M3) k_krt_gqa_paged_flash_decode_split<KRT_KV_FP8_E4M3, 128><<<dim3(c.n_kv_heads, c.kv_n_splits, 1), 128, 0, st>>>(eng->d_q, ly.kv, block_table, cur_len_gpu, act_pages_ptr, n_act_ptr, eng->d_part_o, eng->d_part_m, eng->d_part_l, c.n_q_heads, c.n_kv_heads, c.kv_n_splits, ly.sliding_window, c.attn_scale, c.sparse_topk_pages);
-                else if (ly.kv.kv_dtype == KRT_KV_INT8)     k_krt_gqa_paged_flash_decode_split<KRT_KV_INT8, 128><<<dim3(c.n_kv_heads, c.kv_n_splits, 1), 128, 0, st>>>(eng->d_q, ly.kv, block_table, cur_len_gpu, act_pages_ptr, n_act_ptr, eng->d_part_o, eng->d_part_m, eng->d_part_l, c.n_q_heads, c.n_kv_heads, c.kv_n_splits, ly.sliding_window, c.attn_scale, c.sparse_topk_pages);
-                else                                        k_krt_gqa_paged_flash_decode_split<KRT_KV_Q4, 128><<<dim3(c.n_kv_heads, c.kv_n_splits, 1), 128, 0, st>>>(eng->d_q, ly.kv, block_table, cur_len_gpu, act_pages_ptr, n_act_ptr, eng->d_part_o, eng->d_part_m, eng->d_part_l, c.n_q_heads, c.n_kv_heads, c.kv_n_splits, ly.sliding_window, c.attn_scale, c.sparse_topk_pages);
+                if      (ly.kv.kv_dtype == KRT_KV_BF16)     k_krt_gqa_paged_flash_decode_split<KRT_KV_BF16, 128><<<dim3(c.n_kv_heads, c.kv_n_splits, 1), 128, 0, st>>>(eng->d_q, ly.kv, block_table, dec_len_ptr, act_pages_ptr, n_act_ptr, eng->d_part_o, eng->d_part_m, eng->d_part_l, c.n_q_heads, c.n_kv_heads, c.kv_n_splits, dec_sw, c.attn_scale, act_stride, buf_idx_ptr, swa_rpages, dec_len_bias);
+                else if (ly.kv.kv_dtype == KRT_KV_FP8_E4M3) k_krt_gqa_paged_flash_decode_split<KRT_KV_FP8_E4M3, 128><<<dim3(c.n_kv_heads, c.kv_n_splits, 1), 128, 0, st>>>(eng->d_q, ly.kv, block_table, dec_len_ptr, act_pages_ptr, n_act_ptr, eng->d_part_o, eng->d_part_m, eng->d_part_l, c.n_q_heads, c.n_kv_heads, c.kv_n_splits, dec_sw, c.attn_scale, act_stride, buf_idx_ptr, swa_rpages, dec_len_bias);
+                else if (ly.kv.kv_dtype == KRT_KV_INT8)     k_krt_gqa_paged_flash_decode_split<KRT_KV_INT8, 128><<<dim3(c.n_kv_heads, c.kv_n_splits, 1), 128, 0, st>>>(eng->d_q, ly.kv, block_table, dec_len_ptr, act_pages_ptr, n_act_ptr, eng->d_part_o, eng->d_part_m, eng->d_part_l, c.n_q_heads, c.n_kv_heads, c.kv_n_splits, dec_sw, c.attn_scale, act_stride, buf_idx_ptr, swa_rpages, dec_len_bias);
+                else                                        k_krt_gqa_paged_flash_decode_split<KRT_KV_Q4, 128><<<dim3(c.n_kv_heads, c.kv_n_splits, 1), 128, 0, st>>>(eng->d_q, ly.kv, block_table, dec_len_ptr, act_pages_ptr, n_act_ptr, eng->d_part_o, eng->d_part_m, eng->d_part_l, c.n_q_heads, c.n_kv_heads, c.kv_n_splits, dec_sw, c.attn_scale, act_stride, buf_idx_ptr, swa_rpages, dec_len_bias);
             } else if (c.head_dim == 64) {
-                if      (ly.kv.kv_dtype == KRT_KV_BF16)     k_krt_gqa_paged_flash_decode_split<KRT_KV_BF16, 64><<<dim3(c.n_kv_heads, c.kv_n_splits, 1), 128, 0, st>>>(eng->d_q, ly.kv, block_table, cur_len_gpu, act_pages_ptr, n_act_ptr, eng->d_part_o, eng->d_part_m, eng->d_part_l, c.n_q_heads, c.n_kv_heads, c.kv_n_splits, ly.sliding_window, c.attn_scale, c.sparse_topk_pages);
-                else if (ly.kv.kv_dtype == KRT_KV_FP8_E4M3) k_krt_gqa_paged_flash_decode_split<KRT_KV_FP8_E4M3, 64><<<dim3(c.n_kv_heads, c.kv_n_splits, 1), 128, 0, st>>>(eng->d_q, ly.kv, block_table, cur_len_gpu, act_pages_ptr, n_act_ptr, eng->d_part_o, eng->d_part_m, eng->d_part_l, c.n_q_heads, c.n_kv_heads, c.kv_n_splits, ly.sliding_window, c.attn_scale, c.sparse_topk_pages);
-                else if (ly.kv.kv_dtype == KRT_KV_INT8)     k_krt_gqa_paged_flash_decode_split<KRT_KV_INT8, 64><<<dim3(c.n_kv_heads, c.kv_n_splits, 1), 128, 0, st>>>(eng->d_q, ly.kv, block_table, cur_len_gpu, act_pages_ptr, n_act_ptr, eng->d_part_o, eng->d_part_m, eng->d_part_l, c.n_q_heads, c.n_kv_heads, c.kv_n_splits, ly.sliding_window, c.attn_scale, c.sparse_topk_pages);
-                else                                        k_krt_gqa_paged_flash_decode_split<KRT_KV_Q4, 64><<<dim3(c.n_kv_heads, c.kv_n_splits, 1), 128, 0, st>>>(eng->d_q, ly.kv, block_table, cur_len_gpu, act_pages_ptr, n_act_ptr, eng->d_part_o, eng->d_part_m, eng->d_part_l, c.n_q_heads, c.n_kv_heads, c.kv_n_splits, ly.sliding_window, c.attn_scale, c.sparse_topk_pages);
+                if      (ly.kv.kv_dtype == KRT_KV_BF16)     k_krt_gqa_paged_flash_decode_split<KRT_KV_BF16, 64><<<dim3(c.n_kv_heads, c.kv_n_splits, 1), 128, 0, st>>>(eng->d_q, ly.kv, block_table, dec_len_ptr, act_pages_ptr, n_act_ptr, eng->d_part_o, eng->d_part_m, eng->d_part_l, c.n_q_heads, c.n_kv_heads, c.kv_n_splits, dec_sw, c.attn_scale, act_stride, buf_idx_ptr, swa_rpages, dec_len_bias);
+                else if (ly.kv.kv_dtype == KRT_KV_FP8_E4M3) k_krt_gqa_paged_flash_decode_split<KRT_KV_FP8_E4M3, 64><<<dim3(c.n_kv_heads, c.kv_n_splits, 1), 128, 0, st>>>(eng->d_q, ly.kv, block_table, dec_len_ptr, act_pages_ptr, n_act_ptr, eng->d_part_o, eng->d_part_m, eng->d_part_l, c.n_q_heads, c.n_kv_heads, c.kv_n_splits, dec_sw, c.attn_scale, act_stride, buf_idx_ptr, swa_rpages, dec_len_bias);
+                else if (ly.kv.kv_dtype == KRT_KV_INT8)     k_krt_gqa_paged_flash_decode_split<KRT_KV_INT8, 64><<<dim3(c.n_kv_heads, c.kv_n_splits, 1), 128, 0, st>>>(eng->d_q, ly.kv, block_table, dec_len_ptr, act_pages_ptr, n_act_ptr, eng->d_part_o, eng->d_part_m, eng->d_part_l, c.n_q_heads, c.n_kv_heads, c.kv_n_splits, dec_sw, c.attn_scale, act_stride, buf_idx_ptr, swa_rpages, dec_len_bias);
+                else                                        k_krt_gqa_paged_flash_decode_split<KRT_KV_Q4, 64><<<dim3(c.n_kv_heads, c.kv_n_splits, 1), 128, 0, st>>>(eng->d_q, ly.kv, block_table, dec_len_ptr, act_pages_ptr, n_act_ptr, eng->d_part_o, eng->d_part_m, eng->d_part_l, c.n_q_heads, c.n_kv_heads, c.kv_n_splits, dec_sw, c.attn_scale, act_stride, buf_idx_ptr, swa_rpages, dec_len_bias);
             } else {
-                if      (ly.kv.kv_dtype == KRT_KV_BF16)     k_krt_gqa_paged_flash_decode_split<KRT_KV_BF16, 256><<<dim3(c.n_kv_heads, c.kv_n_splits, 1), 128, 0, st>>>(eng->d_q, ly.kv, block_table, cur_len_gpu, act_pages_ptr, n_act_ptr, eng->d_part_o, eng->d_part_m, eng->d_part_l, c.n_q_heads, c.n_kv_heads, c.kv_n_splits, ly.sliding_window, c.attn_scale, c.sparse_topk_pages);
-                else if (ly.kv.kv_dtype == KRT_KV_FP8_E4M3) k_krt_gqa_paged_flash_decode_split<KRT_KV_FP8_E4M3, 256><<<dim3(c.n_kv_heads, c.kv_n_splits, 1), 128, 0, st>>>(eng->d_q, ly.kv, block_table, cur_len_gpu, act_pages_ptr, n_act_ptr, eng->d_part_o, eng->d_part_m, eng->d_part_l, c.n_q_heads, c.n_kv_heads, c.kv_n_splits, ly.sliding_window, c.attn_scale, c.sparse_topk_pages);
-                else if (ly.kv.kv_dtype == KRT_KV_INT8)     k_krt_gqa_paged_flash_decode_split<KRT_KV_INT8, 256><<<dim3(c.n_kv_heads, c.kv_n_splits, 1), 128, 0, st>>>(eng->d_q, ly.kv, block_table, cur_len_gpu, act_pages_ptr, n_act_ptr, eng->d_part_o, eng->d_part_m, eng->d_part_l, c.n_q_heads, c.n_kv_heads, c.kv_n_splits, ly.sliding_window, c.attn_scale, c.sparse_topk_pages);
-                else                                        k_krt_gqa_paged_flash_decode_split<KRT_KV_Q4, 256><<<dim3(c.n_kv_heads, c.kv_n_splits, 1), 128, 0, st>>>(eng->d_q, ly.kv, block_table, cur_len_gpu, act_pages_ptr, n_act_ptr, eng->d_part_o, eng->d_part_m, eng->d_part_l, c.n_q_heads, c.n_kv_heads, c.kv_n_splits, ly.sliding_window, c.attn_scale, c.sparse_topk_pages);
+                if      (ly.kv.kv_dtype == KRT_KV_BF16)     k_krt_gqa_paged_flash_decode_split<KRT_KV_BF16, 256><<<dim3(c.n_kv_heads, c.kv_n_splits, 1), 128, 0, st>>>(eng->d_q, ly.kv, block_table, dec_len_ptr, act_pages_ptr, n_act_ptr, eng->d_part_o, eng->d_part_m, eng->d_part_l, c.n_q_heads, c.n_kv_heads, c.kv_n_splits, dec_sw, c.attn_scale, act_stride, buf_idx_ptr, swa_rpages, dec_len_bias);
+                else if (ly.kv.kv_dtype == KRT_KV_FP8_E4M3) k_krt_gqa_paged_flash_decode_split<KRT_KV_FP8_E4M3, 256><<<dim3(c.n_kv_heads, c.kv_n_splits, 1), 128, 0, st>>>(eng->d_q, ly.kv, block_table, dec_len_ptr, act_pages_ptr, n_act_ptr, eng->d_part_o, eng->d_part_m, eng->d_part_l, c.n_q_heads, c.n_kv_heads, c.kv_n_splits, dec_sw, c.attn_scale, act_stride, buf_idx_ptr, swa_rpages, dec_len_bias);
+                else if (ly.kv.kv_dtype == KRT_KV_INT8)     k_krt_gqa_paged_flash_decode_split<KRT_KV_INT8, 256><<<dim3(c.n_kv_heads, c.kv_n_splits, 1), 128, 0, st>>>(eng->d_q, ly.kv, block_table, dec_len_ptr, act_pages_ptr, n_act_ptr, eng->d_part_o, eng->d_part_m, eng->d_part_l, c.n_q_heads, c.n_kv_heads, c.kv_n_splits, dec_sw, c.attn_scale, act_stride, buf_idx_ptr, swa_rpages, dec_len_bias);
+                else                                        k_krt_gqa_paged_flash_decode_split<KRT_KV_Q4, 256><<<dim3(c.n_kv_heads, c.kv_n_splits, 1), 128, 0, st>>>(eng->d_q, ly.kv, block_table, dec_len_ptr, act_pages_ptr, n_act_ptr, eng->d_part_o, eng->d_part_m, eng->d_part_l, c.n_q_heads, c.n_kv_heads, c.kv_n_splits, dec_sw, c.attn_scale, act_stride, buf_idx_ptr, swa_rpages, dec_len_bias);
             }
             if (ly.has_attn_gate) {
                 if (po.blk_k == 128) dispatch_gqa_combine_and_prep_o<1, 128>(eng->d_part_o, eng->d_part_m, eng->d_part_l, eng->d_agate, po.su, po.s2, eng->d_xq_bat, eng->d_sc_bat, c.n_q_heads, c.kv_n_splits, c.head_dim, po.K, st);
@@ -576,10 +643,10 @@ KRT_EXPORT void krt_engine_decode_step(
             }
         } else {
             krt_dispatch_gqa_paged_decode(
-                eng->d_q, ly.kv, block_table, cur_len_gpu, act_pages_ptr, n_act_ptr,
+                eng->d_q, ly.kv, block_table, dec_len_ptr, act_pages_ptr, n_act_ptr,
                 eng->d_part_o, eng->d_part_m, eng->d_part_l, eng->d_attn_out,
                 c.n_q_heads, c.n_kv_heads, c.head_dim, c.kv_n_splits,
-                ly.sliding_window, c.attn_scale, c.sparse_topk_pages, st);
+                dec_sw, c.attn_scale, act_stride, st, buf_idx_ptr, swa_rpages, dec_len_bias);
             if (ly.has_attn_gate) {
                 if (po.blk_k == 128) dispatch_prep_adaptive<2, 128>(eng->d_attn_out, eng->d_agate, po.su, po.s2, eng->d_xq_bat, eng->d_sc_bat, nullptr, 1, po.K, st);
                 else                 dispatch_prep_adaptive<2,  64>(eng->d_attn_out, eng->d_agate, po.su, po.s2, eng->d_xq_bat, eng->d_sc_bat, nullptr, 1, po.K, st);
@@ -637,14 +704,20 @@ KRT_EXPORT void krt_engine_decode_step(
                     eng->d_xq_multi, eng->d_sc_multi, n_qkvn, 1, H, st);
             }
             { __nv_bfloat16* tmp = res_cur; res_cur = res_nxt; res_nxt = tmp; }
+            // Zero-copy 70%-depth semantic hidden tap for Noesis-Halo v2 (100% CUDA Graph safe!)
+            if (li == eng->tap_layer_idx && eng->d_tap_hidden != nullptr) {
+                cudaMemcpyAsync(eng->d_tap_hidden, res_cur, (size_t)H * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, st);
+            }
         } else {
             k_krt_postnorm_res_finalnorm_bf16<<<1, 256, 0, st>>>(
                 res_cur, eng->d_proj_out, ly.post_ffn_ln_w, c.post_norm_eps, c.norm_w_offset,
                 eng->final_norm_w, c.rms_norm_eps, c.final_norm_w_offset, eng->d_final_h, 1, H);
+            if (li == eng->tap_layer_idx && eng->d_tap_hidden != nullptr) {
+                cudaMemcpyAsync(eng->d_tap_hidden, eng->d_final_h, (size_t)H * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, st);
+            }
         }
     }
 
-    // Quantized LM-Head + Optional GPU Argmax
     if (c.n_layers == 0) {
         k_krt_rmsnorm_bf16<<<1, 256, 0, st>>>(res_cur, eng->final_norm_w, eng->d_final_h, c.rms_norm_eps, c.final_norm_w_offset, 1, H);
     }
@@ -656,25 +729,63 @@ KRT_EXPORT void krt_engine_decode_step(
     }
 }
 
-// Pure C++/CUDA Batch Forward for BOTH:
-//   - Speculative Tree Verification (`M = 2..16`, `tree_mask != nullptr`, `logits_last_only = 0`)
-//   - Chunked Prefill (`M = 1..max_m`, `tree_mask == nullptr`, `logits_last_only = 1`)
-KRT_EXPORT void krt_engine_forward_batch(
+// Pure C++/CUDA M=1 Decode Step (v2 backward-compatible entry point)
+KRT_EXPORT void krt_engine_decode_step(
     void*          handle,
+    const void*    emb_in_bf16,
+    const int32_t* block_table,
+    const int32_t* pos_gpu,
+    const int32_t* cur_len_gpu,
+    float*         out_logits_f32,
+    int32_t*       out_tok_i32,
+    void*          stream
+) {
+    krt_engine_decode_step_impl(
+        (KrtEngine*)handle, emb_in_bf16, block_table, pos_gpu, cur_len_gpu,
+        nullptr, nullptr, nullptr, nullptr, 0, out_logits_f32, out_tok_i32, (cudaStream_t)stream);
+}
+
+// Pure C++/CUDA M=1 Decode Step v3 (Noesis-Halo Ring Slot + Async Double-Buffered Candidates + Taps)
+KRT_EXPORT void krt_engine_decode_step_v3(
+    void*          handle,
+    const void*    emb_in_bf16,
+    const int32_t* block_table,
+    const int32_t* pos_gpu,
+    const int32_t* cur_len_gpu,
+    const int32_t* kv_write_slot_gpu,
+    const int32_t* ext_cand_pages_dbl,
+    const int32_t* ext_cand_n_dbl,
+    const int32_t* ext_cand_buf_idx,
+    int            ext_cand_stride,
+    float*         out_logits_f32,
+    int32_t*       out_tok_i32,
+    void*          stream
+) {
+    krt_engine_decode_step_impl(
+        (KrtEngine*)handle, emb_in_bf16, block_table, pos_gpu, cur_len_gpu,
+        kv_write_slot_gpu, ext_cand_pages_dbl, ext_cand_n_dbl, ext_cand_buf_idx, ext_cand_stride,
+        out_logits_f32, out_tok_i32, (cudaStream_t)stream);
+}
+
+// Internal unified batch forward supporting v2 Full O(T) AND v3 Noesis-Halo Working Desk + SWA Circular Ring
+static inline void krt_engine_forward_batch_impl(
+    KrtEngine*     eng,
     const void*    emb_in_bf16,      // [M, hidden_size]
     int            M,
     const int32_t* block_table,      // [max_pages]
     const int32_t* pos_ids,          // [M] RoPE positions (optional when tree_mask == nullptr)
-    const int32_t* kv_slots,         // [M] explicit KV logical slots (optional)
+    const int32_t* kv_slots,         // [M] explicit KV logical slots (for Halo global layers or branching trees)
     const uint32_t* tree_mask,       // [M] bitmask for speculative tree verify (nullptr = causal prefill)
     int            prefix_len,       // prefix KV len for tree_mask != nullptr
     int            start_pos,        // start_pos for causal prefill (used when pos_ids == nullptr)
+    int            halo_desk_len,    // >0 activates Halo circular ring prefill on layer_kv_mode==1
+    int            halo_window_base, // Halo circular window start slot
+    int            halo_window_size, // Halo circular window length
+    int            halo_ring_start,  // chunk start offset in [0..window_size), or <0 for initial sink chunk
     float*         out_logits_f32,   // [M, V] if logits_last_only==0 else [1, V]
     int            logits_last_only, // 1 for prefill (only compute last token logits), 0 for spec verify
-    void*          stream
+    cudaStream_t   st
 ) {
-    KrtEngine* eng = (KrtEngine*)handle;
-    cudaStream_t st = (cudaStream_t)stream;
     const KrtEngineConfig& c = eng->cfg;
     const int H = c.hidden_size;
 
@@ -687,9 +798,9 @@ KRT_EXPORT void krt_engine_forward_batch(
         cudaMemcpyAsync(res_cur, emb_in_bf16, (size_t)M * H * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, st);
     }
 
-    // Small helper for host-known start_pos when pos_ids == nullptr: pass pos_ids directly from caller or GPU scalar
     for (int li = 0; li < c.n_layers; ++li) {
         const KrtLayerDesc& ly = eng->layers[(size_t)li];
+        const int kv_mode = eng->layer_kv_mode[(size_t)li];
         const int n_qkv = ly.has_attn_gate ? 4 : 3;
         const KrtProjDesc& pq = ly.projs[0];
         const KrtProjDesc& pk = ly.projs[1];
@@ -723,15 +834,31 @@ KRT_EXPORT void krt_engine_forward_batch(
             krt_proj_run_batch(eng, pg, eng->d_xq_multi + 3 * xq_stride, eng->d_sc_multi + 3 * sc_stride, eng->d_agate, M, st);
         }
 
-        krt_dispatch_qknorm_rope_kv_write(
-            eng->d_q, eng->d_k, eng->d_v, ly.kv, block_table, pos_ids, nullptr, kv_slots,
-            M, c.n_q_heads, c.n_kv_heads, c.head_dim,
-            c.rms_norm_eps, ly.has_qk_norm ? c.qk_scale_factor : 1.0f, ly.rope_theta, ly.has_qk_norm, st);
+        const int32_t* layer_kv_slots = (kv_mode == 2) ? nullptr : kv_slots;
+        const int swa_rcap   = (kv_mode == 2) ? eng->swa_ring_cap : 0;
+        const int swa_rpages = (swa_rcap > 0) ? (swa_rcap / KRT_PAGE_SIZE) : 0;
 
-        krt_dispatch_gqa_paged_prefill_or_tree(
-            eng->d_q, ly.kv, block_table, pos_ids, tree_mask, eng->d_attn_out,
+        krt_dispatch_qknorm_rope_kv_write(
+            eng->d_q, eng->d_k, eng->d_v, ly.kv, block_table, pos_ids, nullptr, layer_kv_slots,
             M, c.n_q_heads, c.n_kv_heads, c.head_dim,
-            prefix_len, start_pos, ly.sliding_window, c.attn_scale, st);
+            c.rms_norm_eps, ly.has_qk_norm ? c.qk_scale_factor : 1.0f, ly.rope_theta, ly.has_qk_norm, st, swa_rcap);
+
+        if (li == eng->last_global_layer_idx && eng->d_tap_query_q != nullptr) {
+            k_krt_gqa_query_mean_f32<<<dim3(M, c.n_kv_heads, 1), 128, 0, st>>>(
+                eng->d_q, eng->d_tap_query_q, M, c.n_q_heads, c.n_kv_heads, c.head_dim);
+        }
+
+        if (kv_mode == 1 && halo_desk_len > 0 && halo_ring_start >= 0 && tree_mask == nullptr) {
+            krt_dispatch_gqa_halo_desk_prefill(
+                eng->d_q, ly.kv, block_table, eng->d_attn_out,
+                M, c.n_q_heads, c.n_kv_heads, c.head_dim,
+                halo_desk_len, halo_window_base, halo_window_size, halo_ring_start, c.attn_scale, st);
+        } else {
+            krt_dispatch_gqa_paged_prefill_or_tree(
+                eng->d_q, ly.kv, block_table, pos_ids, tree_mask, eng->d_attn_out,
+                M, c.n_q_heads, c.n_kv_heads, c.head_dim,
+                prefix_len, start_pos, ly.sliding_window, c.attn_scale, st, swa_rpages);
+        }
 
         if (ly.has_attn_gate) {
             if (po.blk_k == 128) dispatch_prep_adaptive<2, 128>(eng->d_attn_out, eng->d_agate, po.su, po.s2, eng->d_xq_bat, eng->d_sc_bat, nullptr, M, po.K, st);
@@ -766,6 +893,9 @@ KRT_EXPORT void krt_engine_forward_batch(
 
         krt_proj_run_batch(eng, pmd, eng->d_xq_bat, eng->d_sc_bat, eng->d_proj_out, M, st);
         k_krt_postnorm_res_add<<<M, 256, 0, st>>>(res_cur, eng->d_proj_out, ly.post_ffn_ln_w, c.post_norm_eps, c.norm_w_offset, M, H);
+        if (li == eng->tap_layer_idx && eng->d_tap_hidden != nullptr) {
+            cudaMemcpyAsync(eng->d_tap_hidden, res_cur, (size_t)M * H * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, st);
+        }
     }
 
     if (out_logits_f32 != nullptr && eng->lm_head.w_pack != nullptr) {
@@ -778,4 +908,49 @@ KRT_EXPORT void krt_engine_forward_batch(
             krt_run_lmhead(eng, eng->d_final_h, out_logits_f32, M, st);
         }
     }
+}
+
+// Pure C++/CUDA Batch Forward (v2 backward-compatible entry point)
+KRT_EXPORT void krt_engine_forward_batch(
+    void*          handle,
+    const void*    emb_in_bf16,
+    int            M,
+    const int32_t* block_table,
+    const int32_t* pos_ids,
+    const int32_t* kv_slots,
+    const uint32_t* tree_mask,
+    int            prefix_len,
+    int            start_pos,
+    float*         out_logits_f32,
+    int            logits_last_only,
+    void*          stream
+) {
+    krt_engine_forward_batch_impl(
+        (KrtEngine*)handle, emb_in_bf16, M, block_table, pos_ids, kv_slots, tree_mask,
+        prefix_len, start_pos, 0, 0, 0, -1, out_logits_f32, logits_last_only, (cudaStream_t)stream);
+}
+
+// Pure C++/CUDA Batch Forward v3 (Noesis-Halo Circular Working Desk + SWA Circular Ring + Taps)
+KRT_EXPORT void krt_engine_forward_batch_v3(
+    void*          handle,
+    const void*    emb_in_bf16,
+    int            M,
+    const int32_t* block_table,
+    const int32_t* pos_ids,
+    const int32_t* kv_slots,
+    const uint32_t* tree_mask,
+    int            prefix_len,
+    int            start_pos,
+    int            halo_desk_len,
+    int            halo_window_base,
+    int            halo_window_size,
+    int            halo_ring_start,
+    float*         out_logits_f32,
+    int            logits_last_only,
+    void*          stream
+) {
+    krt_engine_forward_batch_impl(
+        (KrtEngine*)handle, emb_in_bf16, M, block_table, pos_ids, kv_slots, tree_mask,
+        prefix_len, start_pos, halo_desk_len, halo_window_base, halo_window_size, halo_ring_start,
+        out_logits_f32, logits_last_only, (cudaStream_t)stream);
 }
