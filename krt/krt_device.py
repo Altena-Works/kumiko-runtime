@@ -297,6 +297,11 @@ def load_krt_cuda_lib() -> ctypes.CDLL:
         if hasattr(lib, "krt_engine_set_swa_ring_cap"):
             lib.krt_engine_set_swa_ring_cap.argtypes = [vp, ci]
             lib.krt_engine_set_swa_ring_cap.restype = ci
+        if hasattr(lib, "krt_engine_set_ps_fast_table"):
+            lib.krt_engine_set_ps_fast_table.argtypes = [vp, ci, vp]
+            lib.krt_engine_set_ps_fast_table.restype = ci
+        if hasattr(lib, "krt_engine_spec_step"):
+            lib.krt_engine_spec_step.argtypes = [vp, vp, ci, vp, vp, vp, vp, vp, vp, vp]
         if hasattr(lib, "krt_engine_forward_batch_v3"):
             lib.krt_engine_forward_batch_v3.argtypes = [
                 vp, vp, ci, vp, vp, vp, vp, ci, ci, ci, ci, ci, ci, vp, ci, vp,

@@ -57,4 +57,4 @@ if defined NOESIS_HALO_DIR (
     )
 )
 
-echo [BUILD OK] Kumiko Runtime (krt) v3 artifacts written to %ROOT%\build\
+echo [BUILD OK] Kumiko Runtime (krt) v4 artifacts written to %ROOT%\build\

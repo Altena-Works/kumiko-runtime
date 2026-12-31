@@ -34,6 +34,8 @@ except ImportError:
 MODE_A_G2 = 0
 MODE_A_G3 = 1
 MODE_B_DUALPS = 2
+MODE_C_BP3E4 = 3
+MODE_D_NP4P1 = 4
 
 _CPU_LIB: ctypes.CDLL | None = None
 _TABLE_CACHE: dict[tuple[float, str | None], dict] = {}
@@ -99,16 +101,34 @@ def load_pclq_rt_cpu_dll() -> ctypes.CDLL:
         + [vp]
     )
     lib.pclq_archive_decode_to_f32_cpu.restype = ci
+    if hasattr(lib, "pclq_rt_repack_g2_to_bp3e4_cpu"):
+        lib.pclq_rt_repack_g2_to_bp3e4_cpu.argtypes = (
+            [vp] * 8 + [ci]
+            + [ci] * 3
+            + [vp, cu64, vp, vp, vp]
+        )
+        lib.pclq_rt_repack_g2_to_bp3e4_cpu.restype = ci
+    if hasattr(lib, "pclq_rt_repack_g2_to_np4p1_cpu"):
+        lib.pclq_rt_repack_g2_to_np4p1_cpu.argtypes = (
+            [vp] * 10 + [ci]
+            + [ci] * 3
+            + [vp, cu64, vp, vp, vp]
+        )
+        lib.pclq_rt_repack_g2_to_np4p1_cpu.restype = ci
     _CPU_LIB = lib
     return lib
 
 
-def get_archive_table(rate: float, tables_dir: Path | str | None = None) -> dict:
+def get_archive_table(
+    rate: float,
+    tables_dir: Path | str | None = None,
+    fallback_dirs: list[Path | str] | tuple[Path | str, ...] | None = None,
+) -> dict:
     r = round(float(rate), 2)
-    tkey = str(Path(tables_dir).resolve()) if tables_dir is not None else None
-    key = (r, tkey)
+    path = resolve_table_path(r, tables_dir=tables_dir, fallback_dirs=fallback_dirs)
+    key = (r, str(path.resolve()))
     if key not in _TABLE_CACHE:
-        _TABLE_CACHE[key] = load_pclq_n16k_table(resolve_table_path(r, tables_dir=tables_dir))
+        _TABLE_CACHE[key] = load_pclq_n16k_table(path)
     return _TABLE_CACHE[key]
 
 
@@ -435,6 +455,7 @@ def transcode_proj_to_pclq_rt(
     verify: bool = False,
     proj_overlay: dict | None = None,
     tables_dir: Path | str | None = None,
+    fallback_dirs: list[Path | str] | tuple[Path | str, ...] | None = None,
 ) -> dict:
     """
     Zero-loss transcode of a single `pclq_n16k_prefix_v1` projection dict -> `PCLQ-RT v1` dict.
@@ -444,7 +465,7 @@ def transcode_proj_to_pclq_rt(
     assert pd["format"] == "pclq_n16k_prefix_v1", f"Unsupported format: {pd['format']}"
     lib = load_pclq_rt_cpu_dll()
     rate = float(pd["rate"])
-    table = get_archive_table(rate, tables_dir=tables_dir)
+    table = get_archive_table(rate, tables_dir=tables_dir, fallback_dirs=fallback_dirs)
 
     N, K = int(pd["shape"][0]), int(pd["shape"][1])
     blk_k, blk_n = int(pd["blk_k"]), int(pd["blk_n"])
@@ -591,6 +612,205 @@ def decode_pclq_rt_to_f32_cpu(rt_proj: dict) -> np.ndarray:
     )
     assert rc == 0, f"pclq_rt_decode_to_f32_cpu failed rc={rc}"
     return out
+
+
+def repack_pclq_rt_g2_to_bp3e4(rt_proj: dict, verify: bool = False) -> dict:
+    """
+    Zero-loss in-memory repack of a `MODE_A_G2 (b_raw == 0)` PCLQ-RT projection into
+    `MODE_C_BP3E4 (rt_mode == 3)`: lane-interleaved 3-bit bitplanes + 4-bit escape nibbles.
+    Eliminates Huffman serial dependencies & LUTs completely with 0.000000 max_diff.
+    """
+    if int(rt_proj["rt_mode"]) != MODE_A_G2 or int(rt_proj["b_raw"]) != 0:
+        return rt_proj
+    lib = load_pclq_rt_cpu_dll()
+    if not hasattr(lib, "pclq_rt_repack_g2_to_bp3e4_cpu"):
+        return rt_proj
+    N, K = int(rt_proj["shape"][0]), int(rt_proj["shape"][1])
+    blk_k, blk_n = int(rt_proj["blk_k"]), int(rt_proj["blk_n"])
+    n_kblk, n_nblk = K // blk_k, N // blk_n
+    n_tiles = n_kblk * n_nblk
+    d0 = rt_proj["dec0"]
+
+    rt_in_np = np.ascontiguousarray(rt_proj["rt_buf"].numpy(), dtype=np.uint8)
+    off_in_np = np.ascontiguousarray(rt_proj["tile_off_16b"].numpy(), dtype=np.uint32)
+    im_np = np.ascontiguousarray(rt_proj["info_mask_T"].numpy(), dtype=np.uint32)
+
+    # Worst-case bound per tile: 48 + 1952 (polar) + 6144 (bp3) + 2048 (esc) = ~10.2 KB
+    cap_bytes = int(n_tiles * 10752 + 1024)
+    out_buf = np.empty(cap_bytes, dtype=np.uint8)
+    out_off = np.empty(n_tiles + 1, dtype=np.uint32)
+    tot_bytes_c = ctypes.c_uint64(0)
+    max_tb_c = ctypes.c_uint32(0)
+
+    rc = lib.pclq_rt_repack_g2_to_bp3e4_cpu(
+        rt_in_np.ctypes.data,
+        off_in_np.ctypes.data,
+        im_np.ctypes.data,
+        d0["fast_w"].ctypes.data,
+        d0["first_code"].ctypes.data,
+        d0["first_idx"].ctypes.data,
+        d0["count_len"].ctypes.data,
+        d0["sorted_payload"].ctypes.data,
+        int(d0["max_len"]),
+        n_kblk,
+        n_nblk,
+        int(rt_proj["k0"]),
+        out_buf.ctypes.data,
+        cap_bytes,
+        out_off.ctypes.data,
+        ctypes.byref(tot_bytes_c),
+        ctypes.byref(max_tb_c),
+    )
+    assert rc == 0, f"pclq_rt_repack_g2_to_bp3e4_cpu failed rc={rc}"
+
+    tot_bytes = int(tot_bytes_c.value)
+    bp_bytes = np.ascontiguousarray(out_buf[:tot_bytes].copy(), dtype=np.uint8)
+    eff_bpw = (tot_bytes * 8.0 + (n_tiles + 1) * 32.0) / float(N * K)
+
+    out_proj = dict(rt_proj)
+    out_proj["format"] = "pclq_rt_v2_bp3e4"
+    out_proj["rt_mode"] = MODE_C_BP3E4
+    out_proj["rt_buf"] = torch.from_numpy(bp_bytes)
+    out_proj["tile_off_16b"] = torch.from_numpy(out_off)
+    out_proj["max_tile_bytes"] = int(max_tb_c.value)
+    out_proj["eff_bpw"] = float(eff_bpw)
+
+    if verify:
+        w_ref = decode_pclq_rt_to_f32_cpu(rt_proj)
+        w_bp3 = decode_pclq_rt_to_f32_cpu(out_proj)
+        max_diff = float(np.max(np.abs(w_bp3 - w_ref)))
+        out_proj["verify_max_diff"] = max_diff
+        assert max_diff == 0.0, f"MODE_C_BP3E4 parity FAILED: max_diff={max_diff}"
+
+    return out_proj
+
+
+def build_fast_ps_polar_table(
+    info_mask_T: np.ndarray,
+    dither_T: np.ndarray,
+    prefix_popc_T: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Precompute constant 5-stage PDEP masks & Polar(dither & ~mask) for ps (words 0..511).
+    Returns:
+      - `ps_fast_tbl` (`uint32[512, 8]` = 16 KB): per word `{mask, mv0, mv1, mv2, mv3, mv4, dither_pol, popc}`
+      - `ps_dither_pol` (`uint32[512]` = 2 KB): `Polar_16384(dither_T[:512] & ~info_mask_T[:512])`
+    Eliminates 100% of dynamic step_mask PDEP computation and 74% zero-mask loads on GPU!
+    """
+    im0 = np.ascontiguousarray(info_mask_T[:512], dtype=np.uint32)
+    di0 = np.ascontiguousarray(dither_T[:512], dtype=np.uint32)
+    pp0 = np.ascontiguousarray(prefix_popc_T[:512], dtype=np.uint32)
+
+    # Precompute Polar_16384(dither & ~mask)
+    dp = (di0 & (~im0)).copy()
+    dp ^= (dp & np.uint32(0xAAAAAAAA)) >> np.uint32(1)
+    dp ^= (dp & np.uint32(0xCCCCCCCC)) >> np.uint32(2)
+    dp ^= (dp & np.uint32(0xF0F0F0F0)) >> np.uint32(4)
+    dp ^= (dp & np.uint32(0xFF00FF00)) >> np.uint32(8)
+    dp ^= (dp & np.uint32(0xFFFF0000)) >> np.uint32(16)
+    stride = 1
+    while stride < 512:
+        step = stride << 1
+        for base in range(0, 512, step):
+            dp[base : base + stride] ^= dp[base + stride : base + step]
+        stride = step
+
+    tbl = np.zeros((512, 8), dtype=np.uint32)
+    for wi in range(512):
+        mask = int(im0[wi])
+        tbl[wi, 0] = mask
+        tbl[wi, 6] = int(dp[wi])
+        tbl[wi, 7] = int(pp0[wi])
+        if mask != 0 and mask != 0xFFFFFFFF:
+            m = mask
+            mk = (~m) & 0xFFFFFFFF
+            for st_i, sh in enumerate((1, 2, 4, 8, 16)):
+                mp = (mk ^ ((mk << 1) & 0xFFFFFFFF)) & 0xFFFFFFFF
+                mp ^= (mp << 2) & 0xFFFFFFFF
+                mp ^= (mp << 4) & 0xFFFFFFFF
+                mp ^= (mp << 8) & 0xFFFFFFFF
+                mp ^= (mp << 16) & 0xFFFFFFFF
+                mv = mp & m
+                m = ((m ^ mv) | (mv >> sh)) & 0xFFFFFFFF
+                mk = (mk & (~mp & 0xFFFFFFFF)) & 0xFFFFFFFF
+                tbl[wi, 1 + st_i] = mv
+    return np.ascontiguousarray(tbl, dtype=np.uint32), np.ascontiguousarray(dp, dtype=np.uint32)
+
+
+def repack_pclq_rt_g2_to_np4p1(rt_proj: dict, verify: bool = False) -> dict:
+    """
+    Zero-loss in-memory repack of a `MODE_A_G2 (b_raw == 0)` PCLQ-RT projection into
+    `MODE_D_NP4P1 (rt_mode == 4)`: 128B-coalesced 4-bit linear nibble-packed weights
+    + 1-bit Polar `ps` + sparse 4-bit escape stream (0.000000 max_diff).
+    Eliminates neg Polar decode, 6x SWAR multiplies, and register spills completely!
+    """
+    if int(rt_proj["rt_mode"]) != MODE_A_G2 or int(rt_proj["b_raw"]) != 0:
+        return rt_proj
+    lib = load_pclq_rt_cpu_dll()
+    if not hasattr(lib, "pclq_rt_repack_g2_to_np4p1_cpu"):
+        return rt_proj
+    N, K = int(rt_proj["shape"][0]), int(rt_proj["shape"][1])
+    blk_k, blk_n = int(rt_proj["blk_k"]), int(rt_proj["blk_n"])
+    n_kblk, n_nblk = K // blk_k, N // blk_n
+    n_tiles = n_kblk * n_nblk
+    d0 = rt_proj["dec0"]
+
+    rt_in_np = np.ascontiguousarray(rt_proj["rt_buf"].numpy(), dtype=np.uint8)
+    off_in_np = np.ascontiguousarray(rt_proj["tile_off_16b"].numpy(), dtype=np.uint32)
+    im_np = np.ascontiguousarray(rt_proj["info_mask_T"].numpy(), dtype=np.uint32)
+    di_np = np.ascontiguousarray(rt_proj["dither_T"].numpy(), dtype=np.uint32)
+    pp_np = np.ascontiguousarray(rt_proj["prefix_popc_T"].numpy(), dtype=np.uint16)
+
+    # Worst-case bound per tile: 48 + 272 (polar ps) + 8192 (nib4) + 2048 (esc) = ~10.6 KB
+    cap_bytes = int(n_tiles * 11264 + 1024)
+    out_buf = np.empty(cap_bytes, dtype=np.uint8)
+    out_off = np.empty(n_tiles + 1, dtype=np.uint32)
+    tot_bytes_c = ctypes.c_uint64(0)
+    max_tb_c = ctypes.c_uint32(0)
+
+    rc = lib.pclq_rt_repack_g2_to_np4p1_cpu(
+        rt_in_np.ctypes.data,
+        off_in_np.ctypes.data,
+        im_np.ctypes.data,
+        di_np.ctypes.data,
+        pp_np.ctypes.data,
+        d0["fast_w"].ctypes.data,
+        d0["first_code"].ctypes.data,
+        d0["first_idx"].ctypes.data,
+        d0["count_len"].ctypes.data,
+        d0["sorted_payload"].ctypes.data,
+        int(d0["max_len"]),
+        n_kblk,
+        n_nblk,
+        int(rt_proj["k0"]),
+        out_buf.ctypes.data,
+        cap_bytes,
+        out_off.ctypes.data,
+        ctypes.byref(tot_bytes_c),
+        ctypes.byref(max_tb_c),
+    )
+    assert rc == 0, f"pclq_rt_repack_g2_to_np4p1_cpu failed rc={rc}"
+
+    tot_bytes = int(tot_bytes_c.value)
+    np4_bytes = np.ascontiguousarray(out_buf[:tot_bytes].copy(), dtype=np.uint8)
+    eff_bpw = (tot_bytes * 8.0 + (n_tiles + 1) * 32.0) / float(N * K)
+
+    out_proj = dict(rt_proj)
+    out_proj["format"] = "pclq_rt_v4_np4p1"
+    out_proj["rt_mode"] = MODE_D_NP4P1
+    out_proj["rt_buf"] = torch.from_numpy(np4_bytes)
+    out_proj["tile_off_16b"] = torch.from_numpy(out_off)
+    out_proj["max_tile_bytes"] = int(max_tb_c.value)
+    out_proj["eff_bpw"] = float(eff_bpw)
+
+    if verify:
+        w_ref = decode_pclq_rt_to_f32_cpu(rt_proj)
+        w_np4 = decode_pclq_rt_to_f32_cpu(out_proj)
+        max_diff = float(np.max(np.abs(w_np4 - w_ref)))
+        out_proj["verify_max_diff"] = max_diff
+        assert max_diff == 0.0, f"MODE_D_NP4P1 parity FAILED: max_diff={max_diff}"
+
+    return out_proj
 
 
 def main() -> None:

@@ -458,6 +458,58 @@ theorem swa_ring_no_collision (C t1 t2 : Nat) (_hC : 0 < C)
     have hm := Nat.mul_le_mul_left C hge
     omega
 
+-- =============================================================================
+-- 9. v4 MODE_D_NP4P1 Exact Sign Absorption, Carry-Free Bias-31 & Speculative Bounds
+-- =============================================================================
+
+/-- Theorem 16: Exact Sign-Plane Absorption & Escape Splitting in `MODE_D_NP4P1`.
+    Absorbing the Polar sign plane `ng` into `kp = if ng then -2*q + 7 else 2*q + 8`
+    while keeping only the single raw Polar plane `ps_pol = xor ps ng` reproduces the
+    exact PCLQ lattice integer `(-1)^ng * (8*q + 2*ps + 1)` with zero error, and
+    splitting `kp` into 4-bit nibble `c4 ∈ [0..15]` plus escape delta `dk = kp - c4`
+    preserves exactness for every `q ∈ Int`. -/
+theorem np4p1_neg_absorption_exact (q : Int) (ps ng : Bool) :
+    let ps_pol : Bool := xor ps ng
+    let ps_i : Int := if ps then 1 else 0
+    let psp_i : Int := if ps_pol then 1 else 0
+    let kp : Int := if ng then -2 * q + 7 else 2 * q + 8
+    let c4 : Int := if 0 ≤ kp ∧ kp ≤ 14 then kp else 15
+    let dk : Int := kp - c4
+    let w_orig : Int := (if ng then -1 else 1) * (8 * q + 2 * ps_i + 1)
+    (4 * kp + 2 * psp_i - 31 = w_orig) ∧
+    ((4 * c4 + 2 * psp_i - 31) + 4 * dk = w_orig) := by
+  intro ps_pol ps_i psp_i kp c4 dk w_orig
+  have h1 : 4 * kp + 2 * psp_i - 31 = w_orig := by
+    cases ps <;> cases ng <;> simp [ps_pol, ps_i, psp_i, kp, w_orig] <;> omega
+  have h2 : (4 * c4 + 2 * psp_i - 31) + 4 * dk = 4 * kp + 2 * psp_i - 31 := by
+    dsimp only [dk]
+    omega
+  exact ⟨h1, h2.trans h1⟩
+
+/-- Theorem 17: Carry-Free SWAR Signed-Bias `-31` Trick in `k_krt_unpack_np4p1_nk`.
+    For every 4-bit base nibble `c4 ∈ [0..15]` and single Polar bit `ps_pol ∈ [0..1]`,
+    `u = 4 * c4 + 2 * ps_pol ∈ [0..62]` satisfies `u + 97 ∈ [97..159] < 256` (so adding
+    `0x61616161` across 4 packed byte lanes causes ZERO inter-byte carry) and XORing
+    with `0x80` produces the exact two's-complement int8 representation of `u - 31`. -/
+theorem np4p1_swar_bias31_no_carry (c4 : Fin 16) (ps_pol : Bool) :
+    let u : Nat := 4 * c4.val + (if ps_pol then 2 else 0)
+    let b : Nat := (u + 97) ^^^ 128
+    let s8 : Int := if b < 128 then (b : Int) else (b : Int) - 256
+    u + 97 < 256 ∧ b < 256 ∧ s8 = (u : Int) - 31 := by
+  revert c4 ps_pol
+  decide
+
+/-- Theorem 18: Speculative Chain Greedy Verification Forward Progress & KV Bound.
+    For any `K`-token draft chain (`K ≥ 0`) with `n_acc ≤ K` accepted draft tokens,
+    emitting `n_acc` matched drafts plus 1 verified bonus/correction token always
+    advances the sequence by `emitted = n_acc + 1 ∈ [1, K + 1]` and never exceeds
+    the `K + 1` KV slots written by `krt_engine_spec_step`. -/
+theorem spec_chain_greedy_bounds (K n_acc : Nat) (hacc : n_acc ≤ K) :
+    let emitted := n_acc + 1
+    1 ≤ emitted ∧ emitted ≤ K + 1 := by
+  dsimp only
+  omega
+
 end PclqRtV1
 
 -- Explicit Axiom Audit (must contain ONLY standard Lean kernel axioms)
@@ -476,3 +528,6 @@ end PclqRtV1
 #print axioms PclqRtV1.halo_multiplicity_conservation
 #print axioms PclqRtV1.spatial_index_double_buffer_race_free
 #print axioms PclqRtV1.swa_ring_no_collision
+#print axioms PclqRtV1.np4p1_neg_absorption_exact
+#print axioms PclqRtV1.np4p1_swar_bias31_no_carry
+#print axioms PclqRtV1.spec_chain_greedy_bounds

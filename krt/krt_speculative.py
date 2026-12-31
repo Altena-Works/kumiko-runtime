@@ -18,30 +18,66 @@ class SpecDrafter(Protocol):
 
 class NgramPromptDrafter:
     """
-    Zero-VRAM Prompt-Lookup / Suffix N-gram Speculative Drafter.
+    Zero-VRAM O(1) Incremental Prompt-Lookup / Suffix N-gram Speculative Drafter.
+    Maintains an incremental suffix-position table across the full context (up to
+    `max_search_window` tokens) so per-step lookup takes < 0.02 ms instead of O(N) scanning!
     Finds the longest recent occurrence of the last `n`-gram (n = max_n..min_n)
-    inside `context_ids` and proposes the following `max_draft` tokens.
+    and proposes the following `max_draft` tokens.
     """
 
-    def __init__(self, min_n: int = 2, max_n: int = 5, max_search_window: int = 8192):
+    def __init__(self, min_n: int = 2, max_n: int = 6, max_search_window: int = 65536):
         self.min_n = int(min_n)
         self.max_n = int(max_n)
         self.max_search_window = int(max_search_window)
+        self._tables: dict[int, dict[tuple[int, ...], int]] = {n: {} for n in range(self.min_n, self.max_n + 1)}
+        self._indexed_len: int = 0
+        self._last_anchor: tuple[int, ...] = ()
 
-    def propose(self, context_ids: list[int], max_draft: int = 5) -> list[int]:
+    def reset(self) -> None:
+        for d in self._tables.values():
+            d.clear()
+        self._indexed_len = 0
+        self._last_anchor = ()
+
+    def _sync_index(self, context_ids: list[int]) -> None:
+        n_ctx = len(context_ids)
+        if self._indexed_len > n_ctx or (
+            self._indexed_len >= 4
+            and (
+                context_ids[0] != self._last_anchor[0]
+                or context_ids[self._indexed_len - 1] != self._last_anchor[1]
+                or context_ids[self._indexed_len // 2] != self._last_anchor[2]
+            )
+        ):
+            self.reset()
+
+        target_end = n_ctx - 1
+        if target_end <= self._indexed_len:
+            return
+        start_end = max(self._indexed_len, max(0, n_ctx - self.max_search_window))
+        for n in range(self.min_n, self.max_n + 1):
+            tbl = self._tables[n]
+            s_lo = max(n, start_end)
+            for end_pos in range(s_lo, target_end):
+                key = tuple(context_ids[end_pos - n : end_pos])
+                tbl[key] = end_pos
+        self._indexed_len = target_end
+        if target_end >= 4:
+            self._last_anchor = (context_ids[0], context_ids[target_end - 1], context_ids[target_end // 2])
+
+    def propose(self, context_ids: list[int], max_draft: int = 7) -> list[int]:
         n_ctx = len(context_ids)
         if max_draft <= 0 or n_ctx < self.min_n + 1:
             return []
-        lo = max(0, n_ctx - self.max_search_window)
+        self._sync_index(context_ids)
+        lo_bound = max(0, n_ctx - self.max_search_window)
         for n in range(min(self.max_n, n_ctx - 1), self.min_n - 1, -1):
-            needle = context_ids[n_ctx - n :]
-            # Search backwards from most recent occurrence for best locality
-            end_i = n_ctx - n - 1
-            for i in range(end_i, lo - 1, -1):
-                if context_ids[i : i + n] == needle:
-                    cand = context_ids[i + n : min(i + n + max_draft, n_ctx)]
-                    if cand:
-                        return list(cand)
+            needle = tuple(context_ids[n_ctx - n :])
+            cont_pos = self._tables[n].get(needle, -1)
+            if cont_pos >= 0 and (cont_pos - n) >= lo_bound and cont_pos < n_ctx:
+                cand = context_ids[cont_pos : min(cont_pos + max_draft, n_ctx)]
+                if cand:
+                    return list(cand)
         return []
 
 
@@ -58,17 +94,11 @@ def build_chain_tree_mask(m: int, dev: torch.device | None = None) -> torch.Tens
     return out.to(dev) if dev is not None else out
 
 
-def verify_draft_chain_greedy(
-    logits_m: torch.Tensor,  # [K + 1, V] logits for [cur_tok, draft_0, ..., draft_{K-1}]
+def verify_draft_chain_greedy_from_preds(
+    preds: list[int],        # [K + 1] argmax token IDs from GPU
     draft_ids: list[int],    # [K] proposed tokens following cur_tok
 ) -> tuple[list[int], int]:
-    """
-    Exact lossless greedy verification of a K-token speculative chain.
-    Returns `(accepted_and_bonus_tokens, n_draft_accepted)`:
-      - Always emits at least 1 token (and up to K + 1 tokens when all K drafts match!).
-      - Bit-identical to running K + 1 sequential M=1 greedy decode steps!
-    """
-    preds = logits_m.argmax(dim=-1).tolist()
+    """Exact lossless greedy verification directly from GPU argmax IDs (32B H2D vs 4.8MB logits)."""
     k = len(draft_ids)
     assert len(preds) == k + 1
     out_toks: list[int] = []
@@ -80,9 +110,22 @@ def verify_draft_chain_greedy(
             n_acc += 1
         else:
             return out_toks, n_acc
-    # All K draft tokens matched -> append bonus token from logits_m[K]!
     out_toks.append(int(preds[k]))
     return out_toks, n_acc
+
+
+def verify_draft_chain_greedy(
+    logits_m: torch.Tensor,  # [K + 1, V] logits for [cur_tok, draft_0, ..., draft_{K-1}]
+    draft_ids: list[int],    # [K] proposed tokens following cur_tok
+) -> tuple[list[int], int]:
+    """
+    Exact lossless greedy verification of a K-token speculative chain.
+    Returns `(accepted_and_bonus_tokens, n_draft_accepted)`:
+      - Always emits at least 1 token (and up to K + 1 tokens when all K drafts match!).
+      - Bit-identical to running K + 1 sequential M=1 greedy decode steps!
+    """
+    preds = logits_m.argmax(dim=-1).tolist()
+    return verify_draft_chain_greedy_from_preds(preds, draft_ids)
 
 
 def verify_draft_chain_sampled(

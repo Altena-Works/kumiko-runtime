@@ -543,6 +543,283 @@ __global__ void k_krt_gqa_split_combine(
 }
 
 // ==============================================================================
+// 3B. CUDA-Graph-Safe Split-KV Speculative Tree Attention (M = 2..8, prefix_len_gpu)
+// ==============================================================================
+// Grid: dim3(n_kv_heads, n_splits, M), Block: 128 threads (4 warps x GQA Q-heads)
+// Reuses vectorized SMEM page load of flash_decode_split across all 16 Q-heads per KV-head,
+// reads `prefix_len_gpu[0]` dynamically (0 CUDA Graph recaptures!), and adds masked draft
+// tokens [prefix_len .. prefix_len + M) in split 0.
+template<int KV_DTYPE, int HEAD_DIM>
+__global__ void __launch_bounds__(128, 2)
+k_krt_gqa_paged_tree_split(
+    const __nv_bfloat16* __restrict__ Q,              // [M, n_q_heads, HEAD_DIM]
+    KrtLayerKvDesc                    kv,
+    const int32_t*       __restrict__ block_table,    // [max_pages]
+    const int32_t*       __restrict__ pos_ids,        // [M] token positions (or nullptr -> prefix_len + m)
+    const int32_t*       __restrict__ prefix_len_gpu, // [1] prefix KV length on GPU (CUDA-Graph safe!)
+    const uint32_t*      __restrict__ tree_mask,      // [M] causal/tree bitmask over draft tokens 0..M-1
+    float*               __restrict__ part_o,         // [M, n_q_heads, n_splits, HEAD_DIM]
+    float*               __restrict__ part_m,         // [M, n_q_heads, n_splits]
+    float*               __restrict__ part_l,         // [M, n_q_heads, n_splits]
+    int M, int n_q_heads, int n_kv_heads, int n_splits,
+    int sliding_window, float attn_scale, int ring_pages = 0
+) {
+    constexpr int D_PER_LANE = HEAD_DIM / 32;
+    constexpr int MAX_GQA_PER_WARP = 8;
+
+    const int kvh = blockIdx.x;
+    const int sp  = blockIdx.y;
+    const int m   = blockIdx.z;
+    if (kvh >= n_kv_heads || sp >= n_splits || m >= M) return;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int gqa_ratio = n_q_heads / n_kv_heads;
+    const int prefix_len = prefix_len_gpu[0];
+    const int my_pos = (pos_ids != nullptr) ? __ldg(&pos_ids[m]) : (prefix_len + m);
+    const int t_start = (sliding_window > 0 && (my_pos + 1) > sliding_window) ? (my_pos + 1 - sliding_window) : 0;
+
+    // Prefix pages span [t_start .. prefix_len)
+    const int first_lp = t_start / KRT_PAGE_SIZE;
+    const int last_lp  = (prefix_len > t_start) ? ((prefix_len - 1) / KRT_PAGE_SIZE) : (first_lp - 1);
+    const int n_total_pages = max(0, last_lp - first_lp + 1);
+    const int pages_per_sp = (n_total_pages + n_splits - 1) / n_splits;
+    const int p_begin = sp * pages_per_sp;
+    const int p_end   = min(p_begin + pages_per_sp, n_total_pages);
+
+    float q_reg[MAX_GQA_PER_WARP][D_PER_LANE];
+    float o_acc[MAX_GQA_PER_WARP][D_PER_LANE];
+    float m_max[MAX_GQA_PER_WARP];
+    float l_sum[MAX_GQA_PER_WARP];
+    int   q_cnt = 0;
+
+    for (int r = warp; r < gqa_ratio && q_cnt < MAX_GQA_PER_WARP; r += 4) {
+        int qh = kvh * gqa_ratio + r;
+        const __nv_bfloat16* qp = Q + ((size_t)m * n_q_heads + qh) * HEAD_DIM;
+        #pragma unroll
+        for (int i = 0; i < D_PER_LANE; ++i) {
+            q_reg[q_cnt][i] = __bfloat162float(__ldg(&qp[i * 32 + lane])) * attn_scale;
+            o_acc[q_cnt][i] = 0.0f;
+        }
+        m_max[q_cnt] = -1e30f;
+        l_sum[q_cnt] = 0.0f;
+        ++q_cnt;
+    }
+
+    __shared__ __half s_k[KRT_PAGE_SIZE][HEAD_DIM];
+    __shared__ __half s_v[KRT_PAGE_SIZE][HEAD_DIM];
+
+    for (int pi = p_begin; pi < p_end; ++pi) {
+        const int lp_logical = first_lp + pi;
+        const int lp = (ring_pages > 0) ? (lp_logical % ring_pages) : lp_logical;
+        const int pp = __ldg(&block_table[lp]);
+        const int page_t0 = lp_logical * KRT_PAGE_SIZE;
+        {
+            constexpr int ELEMS_PER_T = HEAD_DIM / 8;
+            const int sl  = tid >> 3;
+            const int sub = tid & 7;
+            const int d0  = sub * ELEMS_PER_T;
+            const int tok = page_t0 + sl;
+            if (tok >= t_start && tok < prefix_len) {
+                const size_t tok_idx = ((size_t)pp * (size_t)n_kv_heads + (size_t)kvh) * (size_t)KRT_PAGE_SIZE + (size_t)sl;
+                if constexpr (KV_DTYPE == KRT_KV_BF16) {
+                    const uint4* ks = reinterpret_cast<const uint4*>(reinterpret_cast<const __nv_bfloat16*>(kv.k_pool) + tok_idx * HEAD_DIM + d0);
+                    const uint4* vs = reinterpret_cast<const uint4*>(reinterpret_cast<const __nv_bfloat16*>(kv.v_pool) + tok_idx * HEAD_DIM + d0);
+                    #pragma unroll
+                    for (int c = 0; c < ELEMS_PER_T / 8; ++c) {
+                        uint4 kv4 = __ldg(&ks[c]); uint4 vv4 = __ldg(&vs[c]);
+                        const __nv_bfloat16* kb = reinterpret_cast<const __nv_bfloat16*>(&kv4);
+                        const __nv_bfloat16* vb = reinterpret_cast<const __nv_bfloat16*>(&vv4);
+                        #pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            s_k[sl][d0 + c * 8 + j] = __float2half_rn(__bfloat162float(kb[j]));
+                            s_v[sl][d0 + c * 8 + j] = __float2half_rn(__bfloat162float(vb[j]));
+                        }
+                    }
+                } else if constexpr (KV_DTYPE == KRT_KV_FP8_E4M3) {
+                    const float ksc = __half2float(__ldg(&kv.k_scales[tok_idx]));
+                    const float vsc = __half2float(__ldg(&kv.v_scales[tok_idx]));
+                    const uint2* ks = reinterpret_cast<const uint2*>(reinterpret_cast<const uint8_t*>(kv.k_pool) + tok_idx * HEAD_DIM + d0);
+                    const uint2* vs = reinterpret_cast<const uint2*>(reinterpret_cast<const uint8_t*>(kv.v_pool) + tok_idx * HEAD_DIM + d0);
+                    #pragma unroll
+                    for (int c = 0; c < ELEMS_PER_T / 8; ++c) {
+                        uint2 kv2 = __ldg(&ks[c]); uint2 vv2 = __ldg(&vs[c]);
+                        const __nv_fp8_e4m3* kb = reinterpret_cast<const __nv_fp8_e4m3*>(&kv2);
+                        const __nv_fp8_e4m3* vb = reinterpret_cast<const __nv_fp8_e4m3*>(&vv2);
+                        #pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            s_k[sl][d0 + c * 8 + j] = __float2half_rn(float(kb[j]) * ksc);
+                            s_v[sl][d0 + c * 8 + j] = __float2half_rn(float(vb[j]) * vsc);
+                        }
+                    }
+                } else if constexpr (KV_DTYPE == KRT_KV_INT8) {
+                    const float ksc = __half2float(__ldg(&kv.k_scales[tok_idx]));
+                    const float vsc = __half2float(__ldg(&kv.v_scales[tok_idx]));
+                    const uint2* ks = reinterpret_cast<const uint2*>(reinterpret_cast<const int8_t*>(kv.k_pool) + tok_idx * HEAD_DIM + d0);
+                    const uint2* vs = reinterpret_cast<const uint2*>(reinterpret_cast<const int8_t*>(kv.v_pool) + tok_idx * HEAD_DIM + d0);
+                    #pragma unroll
+                    for (int c = 0; c < ELEMS_PER_T / 8; ++c) {
+                        uint2 kv2 = __ldg(&ks[c]); uint2 vv2 = __ldg(&vs[c]);
+                        const int8_t* kb = reinterpret_cast<const int8_t*>(&kv2);
+                        const int8_t* vb = reinterpret_cast<const int8_t*>(&vv2);
+                        #pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            s_k[sl][d0 + c * 8 + j] = __float2half_rn((float)kb[j] * ksc);
+                            s_v[sl][d0 + c * 8 + j] = __float2half_rn((float)vb[j] * vsc);
+                        }
+                    }
+                } else {
+                    const int n_grp = HEAD_DIM >> 5;
+                    const uint8_t* ks = reinterpret_cast<const uint8_t*>(kv.k_pool) + tok_idx * (HEAD_DIM >> 1) + (d0 >> 1);
+                    const uint8_t* vs = reinterpret_cast<const uint8_t*>(kv.v_pool) + tok_idx * (HEAD_DIM >> 1) + (d0 >> 1);
+                    const __half* ksc_p = kv.k_scales + tok_idx * (n_grp * 2);
+                    const __half* vsc_p = kv.v_scales + tok_idx * (n_grp * 2);
+                    #pragma unroll
+                    for (int c = 0; c < ELEMS_PER_T; c += 8) {
+                        int g = (d0 + c) >> 5;
+                        float ksc = __half2float(__ldg(&ksc_p[g * 2 + 0]));
+                        float kmn = __half2float(__ldg(&ksc_p[g * 2 + 1]));
+                        float vsc = __half2float(__ldg(&vsc_p[g * 2 + 0]));
+                        float vmn = __half2float(__ldg(&vsc_p[g * 2 + 1]));
+                        uint32_t kpk = __ldg(reinterpret_cast<const uint32_t*>(ks + (c >> 1)));
+                        uint32_t vpk = __ldg(reinterpret_cast<const uint32_t*>(vs + (c >> 1)));
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            uint32_t kb = (kpk >> (j * 8)) & 0xFFu;
+                            uint32_t vb = (vpk >> (j * 8)) & 0xFFu;
+                            s_k[sl][d0 + c + j * 2 + 0] = __float2half_rn(fmaf((float)(kb & 0xFu), ksc, kmn));
+                            s_k[sl][d0 + c + j * 2 + 1] = __float2half_rn(fmaf((float)(kb >> 4),   ksc, kmn));
+                            s_v[sl][d0 + c + j * 2 + 0] = __float2half_rn(fmaf((float)(vb & 0xFu), vsc, vmn));
+                            s_v[sl][d0 + c + j * 2 + 1] = __float2half_rn(fmaf((float)(vb >> 4),   vsc, vmn));
+                        }
+                    }
+                }
+            } else {
+                #pragma unroll
+                for (int j = 0; j < ELEMS_PER_T; ++j) {
+                    s_k[sl][d0 + j] = __float2half_rn(0.0f);
+                    s_v[sl][d0 + j] = __float2half_rn(0.0f);
+                }
+            }
+        }
+        __syncthreads();
+
+        for (int sl = 0; sl < KRT_PAGE_SIZE; ++sl) {
+            int tok = page_t0 + sl;
+            if (tok < t_start || tok >= prefix_len) continue;
+            float log_m = (kv.slot_log_mult != nullptr) ? __ldg(&kv.slot_log_mult[tok]) : 0.0f;
+            if (log_m < -1e29f) continue;
+            float k_val[D_PER_LANE];
+            float v_val[D_PER_LANE];
+            #pragma unroll
+            for (int i = 0; i < D_PER_LANE; ++i) {
+                k_val[i] = __half2float(s_k[sl][i * 32 + lane]);
+                v_val[i] = __half2float(s_v[sl][i * 32 + lane]);
+            }
+            for (int qi = 0; qi < q_cnt; ++qi) {
+                float dot = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < D_PER_LANE; ++i) dot = fmaf(q_reg[qi][i], k_val[i], dot);
+                #pragma unroll
+                for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xFFFFFFFFu, dot, o);
+                dot += log_m;
+                float m_new = fmaxf(m_max[qi], dot);
+                float alpha = __expf(m_max[qi] - m_new);
+                float beta  = __expf(dot - m_new);
+                l_sum[qi] = fmaf(l_sum[qi], alpha, beta);
+                #pragma unroll
+                for (int i = 0; i < D_PER_LANE; ++i) o_acc[qi][i] = fmaf(o_acc[qi][i], alpha, beta * v_val[i]);
+                m_max[qi] = m_new;
+            }
+        }
+        __syncthreads();
+    }
+
+    // Split 0 also attends the active draft tokens [prefix_len .. prefix_len + M) according to tree_mask[m]
+    if (sp == 0) {
+        uint32_t mask = (tree_mask != nullptr) ? __ldg(&tree_mask[m]) : ((1u << (m + 1)) - 1u);
+        for (int j = 0; j < M; ++j) {
+            if (!((mask >> j) & 1u)) continue;
+            int j_pos = (pos_ids != nullptr) ? __ldg(&pos_ids[j]) : (prefix_len + j);
+            if (j_pos < t_start) continue;
+            int tok = prefix_len + j;
+            int lp = tok / KRT_PAGE_SIZE;
+            int sl = tok - lp * KRT_PAGE_SIZE;
+            if (ring_pages > 0) lp %= ring_pages;
+            int pp = __ldg(&block_table[lp]);
+            float k_val[D_PER_LANE];
+            float v_val[D_PER_LANE];
+            #pragma unroll
+            for (int i = 0; i < D_PER_LANE; ++i) {
+                int d = i * 32 + lane;
+                k_val[i] = krt_kv_load_elem<KV_DTYPE>(kv.k_pool, kv.k_scales, pp, kvh, sl, d, n_kv_heads, HEAD_DIM);
+                v_val[i] = krt_kv_load_elem<KV_DTYPE>(kv.v_pool, kv.v_scales, pp, kvh, sl, d, n_kv_heads, HEAD_DIM);
+            }
+            for (int qi = 0; qi < q_cnt; ++qi) {
+                float dot = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < D_PER_LANE; ++i) dot = fmaf(q_reg[qi][i], k_val[i], dot);
+                #pragma unroll
+                for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xFFFFFFFFu, dot, o);
+                float m_new = fmaxf(m_max[qi], dot);
+                float alpha = __expf(m_max[qi] - m_new);
+                float beta  = __expf(dot - m_new);
+                l_sum[qi] = fmaf(l_sum[qi], alpha, beta);
+                #pragma unroll
+                for (int i = 0; i < D_PER_LANE; ++i) o_acc[qi][i] = fmaf(o_acc[qi][i], alpha, beta * v_val[i]);
+                m_max[qi] = m_new;
+            }
+        }
+    }
+
+    for (int qi = 0; qi < q_cnt; ++qi) {
+        int qh = kvh * gqa_ratio + (warp + qi * 4);
+        size_t mq = (size_t)m * (size_t)n_q_heads + (size_t)qh;
+        size_t o_base = (mq * n_splits + sp) * HEAD_DIM;
+        float inv_l = (l_sum[qi] > 0.0f) ? (1.0f / l_sum[qi]) : 0.0f;
+        #pragma unroll
+        for (int i = 0; i < D_PER_LANE; ++i) part_o[o_base + i * 32 + lane] = o_acc[qi][i] * inv_l;
+        if (lane == 0) {
+            part_m[mq * n_splits + sp] = m_max[qi];
+            part_l[mq * n_splits + sp] = l_sum[qi];
+        }
+    }
+}
+
+__global__ void k_krt_gqa_tree_split_combine(
+    const float*   __restrict__ part_o, // [M, n_q_heads, n_splits, head_dim]
+    const float*   __restrict__ part_m, // [M, n_q_heads, n_splits]
+    const float*   __restrict__ part_l, // [M, n_q_heads, n_splits]
+    __nv_bfloat16* __restrict__ out,    // [M, n_q_heads, head_dim]
+    int M, int n_q_heads, int n_splits, int head_dim
+) {
+    const int qh = blockIdx.x;
+    const int m  = blockIdx.y;
+    if (qh >= n_q_heads || m >= M) return;
+    const int d = threadIdx.x;
+    if (d >= head_dim) return;
+
+    const size_t mq = (size_t)m * (size_t)n_q_heads + (size_t)qh;
+    float g_m = -1e30f;
+    for (int sp = 0; sp < n_splits; ++sp) {
+        float l = __ldg(&part_l[mq * n_splits + sp]);
+        if (l > 0.0f) g_m = fmaxf(g_m, __ldg(&part_m[mq * n_splits + sp]));
+    }
+    float g_l = 0.0f;
+    float acc = 0.0f;
+    for (int sp = 0; sp < n_splits; ++sp) {
+        float l = __ldg(&part_l[mq * n_splits + sp]);
+        if (l <= 0.0f) continue;
+        float mv = __ldg(&part_m[mq * n_splits + sp]);
+        float w = l * __expf(mv - g_m);
+        g_l += w;
+        acc = fmaf(w, __ldg(&part_o[(mq * n_splits + sp) * head_dim + d]), acc);
+    }
+    out[mq * head_dim + d] = __float2bfloat16_rn((g_l > 0.0f) ? (acc / g_l) : 0.0f);
+}
+
+// ==============================================================================
 // 4. Speculative Tree-Mask Paged Attention Verify (M = 2..16) & Prefill Paged Attn
 // ==============================================================================
 // Grid: dim3(n_q_heads, M, 1), Block: 32 threads (1 warp per (qh, m))
@@ -1043,6 +1320,40 @@ static inline void krt_dispatch_gqa_paged_prefill_or_tree(
         else if (kv.kv_dtype == KRT_KV_FP8_E4M3) KRT_DISPATCH_PAGED_PREFILL_HD(KRT_KV_FP8_E4M3, 256);
         else if (kv.kv_dtype == KRT_KV_INT8)     KRT_DISPATCH_PAGED_PREFILL_HD(KRT_KV_INT8, 256);
         else                                     KRT_DISPATCH_PAGED_PREFILL_HD(KRT_KV_Q4, 256);
+    }
+}
+
+#define KRT_DISPATCH_PAGED_TREE_SPLIT_HD(KVD, HD) do { \
+    k_krt_gqa_paged_tree_split<KVD, HD><<<dim3(n_kv_heads, n_splits, M), 128, 0, st>>>( \
+        Q, kv, block_table, pos_ids, prefix_len_gpu, tree_mask, \
+        part_o, part_m, part_l, M, n_q_heads, n_kv_heads, n_splits, sliding_window, attn_scale, ring_pages); \
+    k_krt_gqa_tree_split_combine<<<dim3(n_q_heads, M, 1), HD, 0, st>>>( \
+        part_o, part_m, part_l, out, M, n_q_heads, n_splits, HD); \
+} while (0)
+
+static inline void krt_dispatch_gqa_paged_tree_split(
+    const __nv_bfloat16* Q, KrtLayerKvDesc kv,
+    const int32_t* block_table, const int32_t* pos_ids,
+    const int32_t* prefix_len_gpu, const uint32_t* tree_mask,
+    float* part_o, float* part_m, float* part_l, __nv_bfloat16* out,
+    int M, int n_q_heads, int n_kv_heads, int head_dim, int n_splits,
+    int sliding_window, float attn_scale, cudaStream_t st, int ring_pages = 0
+) {
+    if (head_dim == 128) {
+        if      (kv.kv_dtype == KRT_KV_BF16)     KRT_DISPATCH_PAGED_TREE_SPLIT_HD(KRT_KV_BF16, 128);
+        else if (kv.kv_dtype == KRT_KV_FP8_E4M3) KRT_DISPATCH_PAGED_TREE_SPLIT_HD(KRT_KV_FP8_E4M3, 128);
+        else if (kv.kv_dtype == KRT_KV_INT8)     KRT_DISPATCH_PAGED_TREE_SPLIT_HD(KRT_KV_INT8, 128);
+        else                                     KRT_DISPATCH_PAGED_TREE_SPLIT_HD(KRT_KV_Q4, 128);
+    } else if (head_dim == 64) {
+        if      (kv.kv_dtype == KRT_KV_BF16)     KRT_DISPATCH_PAGED_TREE_SPLIT_HD(KRT_KV_BF16, 64);
+        else if (kv.kv_dtype == KRT_KV_FP8_E4M3) KRT_DISPATCH_PAGED_TREE_SPLIT_HD(KRT_KV_FP8_E4M3, 64);
+        else if (kv.kv_dtype == KRT_KV_INT8)     KRT_DISPATCH_PAGED_TREE_SPLIT_HD(KRT_KV_INT8, 64);
+        else                                     KRT_DISPATCH_PAGED_TREE_SPLIT_HD(KRT_KV_Q4, 64);
+    } else {
+        if      (kv.kv_dtype == KRT_KV_BF16)     KRT_DISPATCH_PAGED_TREE_SPLIT_HD(KRT_KV_BF16, 256);
+        else if (kv.kv_dtype == KRT_KV_FP8_E4M3) KRT_DISPATCH_PAGED_TREE_SPLIT_HD(KRT_KV_FP8_E4M3, 256);
+        else if (kv.kv_dtype == KRT_KV_INT8)     KRT_DISPATCH_PAGED_TREE_SPLIT_HD(KRT_KV_INT8, 256);
+        else                                     KRT_DISPATCH_PAGED_TREE_SPLIT_HD(KRT_KV_Q4, 256);
     }
 }
 

@@ -46,4 +46,4 @@ if [[ -n "${NOESIS_HALO_DIR:-}" ]]; then
   fi
 fi
 
-echo "[BUILD OK] Kumiko Runtime (krt) v3 artifacts written to ${ROOT}/build/"
+echo "[BUILD OK] Kumiko Runtime (krt) v4 artifacts written to ${ROOT}/build/"

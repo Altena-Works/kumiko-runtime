@@ -22,20 +22,44 @@ MAX_CANON_STRIDE = 22
 DEFAULT_TABLES_DIR = Path(__file__).resolve().parent.parent / "tables"
 
 
-def resolve_table_path(rate: float, tables_dir: Path | str | None = None) -> Path:
-    """Resolve the binary table file for `rate` from explicit dir, `PCLQ_TABLES_DIR`, or `<repo>/tables`."""
-    base = Path(tables_dir) if tables_dir is not None else Path(os.environ.get("PCLQ_TABLES_DIR", str(DEFAULT_TABLES_DIR)))
+def resolve_table_path(
+    rate: float,
+    tables_dir: Path | str | None = None,
+    fallback_dirs: list[Path | str] | tuple[Path | str, ...] | None = None,
+) -> Path:
+    """Resolve the binary table file for `rate` from explicit dir, `PCLQ_TABLES_DIR`, `<repo>/tables`, or fallback dirs (e.g. `model_dir`)."""
     tag = f"{round(float(rate), 2):.2f}".replace(".", "p") + "b"
-    candidates = [
-        base / f"pclq_n16k_{tag}.bin",
-        base / f"dualps_n16k_{tag}.bin",
-    ]
-    for p in candidates:
-        if p.is_file():
-            return p
+    search_dirs: list[Path] = []
+    if tables_dir is not None:
+        search_dirs.append(Path(tables_dir))
+    env_dir = os.environ.get("PCLQ_TABLES_DIR")
+    if env_dir:
+        search_dirs.append(Path(env_dir))
+    search_dirs.append(DEFAULT_TABLES_DIR)
+    if fallback_dirs:
+        for fd in fallback_dirs:
+            if fd is not None:
+                search_dirs.append(Path(fd))
+
+    seen: set[Path] = set()
+    checked: list[Path] = []
+    for base in search_dirs:
+        try:
+            key = base.resolve()
+        except OSError:
+            key = base
+        if key in seen:
+            continue
+        seen.add(key)
+        checked.append(base)
+        for name in (f"pclq_n16k_{tag}.bin", f"dualps_n16k_{tag}.bin"):
+            cand = base / name
+            if cand.is_file():
+                return cand
     raise FileNotFoundError(
-        f"Missing PCLQ table for rate={rate:.2f}b in {base} "
-        f"(looked for {[c.name for c in candidates]}; set PCLQ_TABLES_DIR or pass tables_dir)"
+        f"Missing PCLQ table for rate={rate:.2f}b "
+        f"(looked for pclq_n16k_{tag}.bin / dualps_n16k_{tag}.bin in {[str(d) for d in checked]}; "
+        f"set PCLQ_TABLES_DIR or pass tables_dir)"
     )
 
 

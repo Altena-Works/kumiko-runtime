@@ -22,6 +22,7 @@
 
 static constexpr int KRT_MAX_CANON_STRIDE = 22;
 static constexpr int KRT_POLAR_U32_CNT    = 488; // exact for k0=2064, k1=13533
+static constexpr int KRT_POLAR_PS_U32_CNT = 68;  // exact for MODE_D_NP4P1 ps-only (k0<=2176, 272B, 16B-aligned at +320)
 static constexpr int KRT_PAGE_SIZE        = 16;  // Paged KV block size (tokens/page)
 static constexpr int KRT_MAX_STREAMK_SPLITS = 16;
 
@@ -129,7 +130,9 @@ static inline int krt_configure_persisting_l2_impl(
     cudaDeviceGetAttribute(&max_persist, cudaDevAttrMaxPersistingL2CacheSize, dev);
     if (max_persist <= 0 || !base_ptr || num_bytes == 0) return 0;
 
-    size_t set_aside = (size_t)((double)max_persist * 0.75);
+    // Cap set-aside to <= 50% of max_persist and keep missProp = Normal so L2 never
+    // evicts active weight streams, unpacked INT8 tiles, or activations!
+    size_t set_aside = (size_t)((double)max_persist * 0.50);
     if (num_bytes < set_aside) set_aside = num_bytes;
     cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, set_aside);
 
@@ -139,7 +142,7 @@ static inline int krt_configure_persisting_l2_impl(
     attr.accessPolicyWindow.num_bytes = (num_bytes < set_aside) ? num_bytes : set_aside;
     attr.accessPolicyWindow.hitRatio  = (hit_ratio > 0.0f && hit_ratio <= 1.0f) ? hit_ratio : 1.0f;
     attr.accessPolicyWindow.hitProp   = cudaAccessPropertyPersisting;
-    attr.accessPolicyWindow.missProp  = cudaAccessPropertyStreaming;
+    attr.accessPolicyWindow.missProp  = cudaAccessPropertyNormal;
     cudaError_t err = cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &attr);
     return (err == cudaSuccess) ? 0 : (int)err;
 }
@@ -389,16 +392,34 @@ __device__ __forceinline__ uint32_t read_u32_unaligned_ldg(const uint32_t* src, 
 __device__ __forceinline__ uint32_t expand_info_word(uint32_t bits, uint32_t mask, uint32_t dither) {
     if (mask == 0u) return dither;
     if (mask == 0xFFFFFFFFu) return bits;
-    uint32_t out = dither & ~mask;
+    // Branchless 5-stage Hacker's Delight PDEP (zero loop, zero warp divergence!)
     uint32_t m = mask;
-    uint32_t src = bits;
-    while (m) {
-        uint32_t lsb0 = m & (0u - m); m ^= lsb0;
-        out |= lsb0 & (0u - (src & 1u)); src >>= 1;
-        uint32_t lsb1 = m & (0u - m); m ^= lsb1;
-        out |= lsb1 & (0u - (src & 1u)); src >>= 1;
-    }
-    return out;
+    uint32_t mk = ~m;
+    uint32_t mv0, mv1, mv2, mv3, mv4;
+    auto step_mask = [&] __device__ (int shift) -> uint32_t {
+        uint32_t mp = mk ^ (mk << 1);
+        mp ^= mp << 2;
+        mp ^= mp << 4;
+        mp ^= mp << 8;
+        mp ^= mp << 16;
+        uint32_t mv = mp & m;
+        m = (m ^ mv) | (mv >> shift);
+        mk &= ~mp;
+        return mv;
+    };
+    mv0 = step_mask(1);
+    mv1 = step_mask(2);
+    mv2 = step_mask(4);
+    mv3 = step_mask(8);
+    mv4 = step_mask(16);
+
+    uint32_t x = bits;
+    x = (x & ~mv4) | ((x << 16) & mv4);
+    x = (x & ~mv3) | ((x <<  8) & mv3);
+    x = (x & ~mv2) | ((x <<  4) & mv2);
+    x = (x & ~mv1) | ((x <<  2) & mv1);
+    x = (x & ~mv0) | ((x <<  1) & mv0);
+    return (x & mask) | (dither & ~mask);
 }
 
 __device__ __forceinline__ void polar_warp_16384(uint32_t v[16], int lane) {
@@ -497,6 +518,66 @@ __device__ __forceinline__ void decode_polar_tile_warp_ldg(
     for (int i = 0; i < 16; ++i) ps_w[i] ^= neg_w[i];
 }
 
+// Ultra-fast single-plane Polar decode for MODE_D_NP4P1 (ps only, k0=2064):
+//   - Precomputed 16 KB ps_fast_tbl[512 * 2] uint4s: {mask, mv0, mv1, mv2} & {mv3, mv4, dither_pol, popc}
+//   - 74.4% zero-mask words skip loads & PDEP completely; remaining partial words run 15-op shift-only PDEP!
+//   - Only 1x polar_warp_16384 (zero neg_w[16] registers -> STACK=0!) + constant XOR with Polar(dither & ~mask).
+template<bool FAST_PS>
+__device__ __forceinline__ void decode_polar_ps_only_warp_ldg(
+    const uint32_t* __restrict__ g_pol,
+    const uint32_t* __restrict__ ps_fast_tbl,   // [512 * 8] when FAST_PS==true
+    const uint32_t* __restrict__ info_mask_T,   // fallback when FAST_PS==false
+    const uint32_t* __restrict__ dither_T,
+    const uint16_t* __restrict__ prefix_popc_T,
+    int lane,
+    uint32_t ps_w[16]
+) {
+    const int wbase = lane * 16;
+    if constexpr (FAST_PS) {
+        const uint4* tbl4 = reinterpret_cast<const uint4*>(ps_fast_tbl);
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            int wi = wbase + i;
+            uint4 t0 = __ldg(&tbl4[wi * 2 + 0]); // x=mask, y=mv0, z=mv1, w=mv2
+            if (t0.x == 0u) {
+                ps_w[i] = 0u;
+            } else {
+                uint4 t1 = __ldg(&tbl4[wi * 2 + 1]); // x=mv3, y=mv4, z=dither_pol, w=popc
+                uint32_t x = read_u32_unaligned_ldg(g_pol, t1.w);
+                if (t0.x == 0xFFFFFFFFu) {
+                    ps_w[i] = x;
+                } else {
+                    x = (x & ~t1.y) | ((x << 16) & t1.y);
+                    x = (x & ~t1.x) | ((x <<  8) & t1.x);
+                    x = (x & ~t0.w) | ((x <<  4) & t0.w);
+                    x = (x & ~t0.z) | ((x <<  2) & t0.z);
+                    x = (x & ~t0.y) | ((x <<  1) & t0.y);
+                    ps_w[i] = x & t0.x;
+                }
+            }
+        }
+        polar_warp_16384(ps_w, lane);
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            ps_w[i] ^= __ldg(&tbl4[(wbase + i) * 2 + 1]).z;
+        }
+    } else {
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            int wi = wbase + i;
+            uint32_t m0 = __ldg(&info_mask_T[wi]);
+            uint32_t d0 = __ldg(&dither_T[wi]);
+            if (m0 == 0u) {
+                ps_w[i] = d0;
+            } else {
+                uint32_t bits0 = read_u32_unaligned_ldg(g_pol, (uint32_t)__ldg(&prefix_popc_T[wi]));
+                ps_w[i] = expand_info_word(bits0, m0, d0);
+            }
+        }
+        polar_warp_16384(ps_w, lane);
+    }
+}
+
 // ==============================================================================
 // Canonical Prefix Decoders: 3-Tier LUT (Reg-L0 / SMEM / TMU-L1Tex / Dual-Port)
 // + Multi-Symbol 2-Pair 10-bit Fast LUT (0-bitstream-change, 0-loss!)
@@ -561,6 +642,7 @@ struct SmemMsbStream {
 
     __device__ __forceinline__ uint32_t peek5()  const { return (uint32_t)(bb >> 59); }
     __device__ __forceinline__ uint32_t peek10() const { return (uint32_t)(bb >> 54); }
+    __device__ __forceinline__ uint32_t peek13() const { return (uint32_t)(bb >> 51); }
     __device__ __forceinline__ uint32_t peek20() const { return (uint32_t)(bb >> 44); }
     __device__ __forceinline__ void consume(int n) { bb <<= n; av -= n; }
     __device__ __forceinline__ int8_t read_s8() {
@@ -642,6 +724,183 @@ __device__ __forceinline__ uint32_t dev_decode_g2_pair_v2(
         w1 = (uint32_t)(uint8_t)(int8_t)((B_RAW == 0) ? (8 * q + 1) : q);
     }
     return w0 | (w1 << 8);
+}
+
+// ==============================================================================
+// Compact 13-bit uint16_t Fast LUT (16 KiB SMEM) for MODE_A_G2 (b_raw == 0)
+// Cuts 32-lane slow-path warp divergence from 67.9% -> 15.8% with 0 ABI changes!
+// ==============================================================================
+__device__ __forceinline__ uint16_t krt_pack_g2_u16(
+    uint32_t v0, uint32_t v1, uint32_t e0, uint32_t e1, uint32_t len
+) {
+    uint32_t u0 = (uint32_t)((((int)(int8_t)(uint8_t)v0 - 1) >> 3) + 16) & 31u;
+    uint32_t u1 = (uint32_t)((((int)(int8_t)(uint8_t)v1 - 1) >> 3) + 16) & 31u;
+    return (uint16_t)((len & 0xFu) | ((e0 & 1u) << 4) | ((e1 & 1u) << 5) | (u0 << 6) | (u1 << 11));
+}
+
+__device__ __forceinline__ void krt_build_s_lut13_128t(
+    uint16_t* s_lut13, const uint32_t* g_fw0, const CanonSlowDev& slow0, int tid
+) {
+    for (int i = tid; i < 1024; i += 128) {
+        uint32_t e10 = __ldg(&g_fw0[i]);
+        uint32_t len = e10 & 31u;
+        uint16_t packed = 0u;
+        if (len != 0u) {
+            packed = krt_pack_g2_u16(e10 >> 8, e10 >> 16, (e10 >> 5) & 1u, (e10 >> 6) & 1u, len);
+        }
+        uint32_t p32 = (uint32_t)packed | ((uint32_t)packed << 16);
+        uint32_t* dst32 = reinterpret_cast<uint32_t*>(s_lut13 + (i << 3));
+        dst32[0] = p32; dst32[1] = p32; dst32[2] = p32; dst32[3] = p32;
+    }
+    __syncthreads();
+    for (int l = 11; l <= 13 && l <= slow0.max_len; ++l) {
+        uint32_t cnt = (uint32_t)slow0.count_len[l];
+        if (cnt == 0u) continue;
+        uint32_t fc = slow0.first_code[l];
+        uint32_t fi = (uint32_t)slow0.first_idx[l];
+        int rep = 1 << (13 - l);
+        for (uint32_t k = (uint32_t)tid; k < cnt; k += 128u) {
+            uint32_t pay = __ldg(&slow0.sorted_payload[fi + k]);
+            uint16_t packed = krt_pack_g2_u16(pay, pay >> 8, (pay >> 16) & 1u, (pay >> 17) & 1u, (uint32_t)l);
+            uint32_t base = (fc + k) << (13 - l);
+            for (int r = 0; r < rep; ++r) s_lut13[base + (uint32_t)r] = packed;
+        }
+    }
+}
+
+template<int DIR, bool USE_LDG = false>
+__device__ __forceinline__ uint32_t dev_decode_g2_pair_13b(
+    SmemMsbStream<DIR, USE_LDG>& bs,
+    const uint16_t* __restrict__ s_lut13,
+    const CanonSlowDev& slow
+) {
+    bs.refill();
+    uint32_t e = (uint32_t)s_lut13[bs.peek13()];
+    uint32_t meta = e & 0x3Fu;
+    if (__builtin_expect(meta - 1u < 13u, 1)) {
+        bs.consume((int)meta);
+        uint32_t w0 = (((e >> 3) & 0xF8u) - 127u) & 0xFFu;
+        uint32_t w1 = (((e >> 8) & 0xF8u) - 127u) & 0xFFu;
+        return w0 | (w1 << 8);
+    }
+    uint32_t pay = 0u;
+    uint32_t len = e & 0xFu;
+    if (len != 0u) {
+        bs.consume((int)len);
+        uint32_t w0 = (((e >> 3) & 0xF8u) - 127u) & 0xFFu;
+        uint32_t w1 = (((e >> 8) & 0xF8u) - 127u) & 0xFFu;
+        pay = w0 | (w1 << 8) | (((e >> 4) & 3u) << 16);
+    } else {
+        uint32_t p20 = bs.peek20();
+        for (int l = 14; l <= slow.max_len; ++l) {
+            uint32_t cnt = (uint32_t)slow.count_len[l];
+            if (cnt == 0u) continue;
+            uint32_t val = p20 >> (20 - l);
+            if (val >= slow.first_code[l] && (val - slow.first_code[l]) < cnt) {
+                pay = __ldg(&slow.sorted_payload[(uint32_t)slow.first_idx[l] + (val - slow.first_code[l])]);
+                bs.consume(l);
+                break;
+            }
+        }
+    }
+    uint32_t w0 = pay & 0xFFu;
+    uint32_t w1 = (pay >> 8) & 0xFFu;
+    if (pay & 0x10000u) {
+        int q = (int)bs.read_s8();
+        w0 = (uint32_t)(uint8_t)(int8_t)(8 * q + 1);
+    }
+    if (pay & 0x20000u) {
+        int q = (int)bs.read_s8();
+        w1 = (uint32_t)(uint8_t)(int8_t)(8 * q + 1);
+    }
+    return w0 | (w1 << 8);
+}
+
+// ==============================================================================
+// MODE_C_BP3E4 (rt_mode == 3): Zero-LUT Branchless SWAR 3-Bit + 4-Bit Escape
+// ==============================================================================
+struct LsbNib4Stream {
+    const uint32_t* ptr;
+    uint32_t cur;
+    int left;
+
+    __device__ __forceinline__ void init(const uint32_t* start) {
+        ptr = start;
+        cur = 0u;
+        left = 0;
+    }
+    __device__ __forceinline__ uint32_t read4() {
+        if (left == 0) {
+            cur = __ldg(ptr++);
+            left = 8;
+        }
+        uint32_t v = cur & 0xFu;
+        cur >>= 4;
+        --left;
+        return v;
+    }
+    __device__ __forceinline__ int read_esc_q() {
+        uint32_t nib = read4();
+        if (__builtin_expect(nib < 15u, 1)) {
+            return (nib < 8u) ? (-4 - (int)nib) : ((int)nib - 4);
+        }
+        uint32_t lo = read4();
+        uint32_t hi = read4();
+        return (int)(int8_t)((hi << 4) | lo);
+    }
+    __device__ __forceinline__ int read_esc_dk_np4() {
+        uint32_t nib = read4();
+        if (__builtin_expect(nib < 8u, 1))  return -16 - (int)nib;
+        if (__builtin_expect(nib < 15u, 1)) return (int)nib - 8;
+        uint32_t lo = read4();
+        uint32_t hi = read4();
+        return (int)(int8_t)((hi << 4) | lo) - 15;
+    }
+};
+
+// 100% 128-byte coalesced warp-interleaved 4-bit escape stream (stride = 32 u32s per warp step!)
+struct WarpStridedNib4Stream {
+    const uint32_t* ptr;
+    uint32_t cur;
+    int left;
+
+    __device__ __forceinline__ void init(const uint32_t* lane_start) {
+        ptr = lane_start;
+        cur = 0u;
+        left = 0;
+    }
+    __device__ __forceinline__ uint32_t read4() {
+        if (left == 0) {
+            cur = __ldg(ptr);
+            ptr += 32;
+            left = 8;
+        }
+        uint32_t v = cur & 0xFu;
+        cur >>= 4;
+        --left;
+        return v;
+    }
+    __device__ __forceinline__ int read_esc_dk_np4() {
+        uint32_t nib = read4();
+        if (__builtin_expect(nib < 8u, 1))  return -16 - (int)nib;
+        if (__builtin_expect(nib < 15u, 1)) return (int)nib - 8;
+        uint32_t lo = read4();
+        uint32_t hi = read4();
+        return (int)(int8_t)((hi << 4) | lo) - 15;
+    }
+};
+
+// Branchless 14-op SWAR unpack of 4 signed int8 weights from 3-bit bitplanes (c in 0..7 -> q_base = c - 3)
+__device__ __forceinline__ uint32_t swar_bp3_4w(
+    uint32_t b0, uint32_t b1, uint32_t b2, uint32_t ps4, uint32_t ng4
+) {
+    uint32_t v = ((ps4 & 0xFu) * 0x00408102u) & 0x02020202u;
+    v |= ((b0 & 0xFu) * 0x01020408u) & 0x08080808u;
+    v |= ((b1 & 0xFu) * 0x02040810u) & 0x10101010u;
+    v |= ((b2 & 0xFu) * 0x04081020u) & 0x20202020u;
+    uint32_t pk = (v + 0x69696969u) ^ 0x80808080u;
+    uint32_t nl = ((ng4 & 0xFu) * 0x00204081u) & 0x01010101u;
+    return (pk ^ (nl * 0xFFu)) + nl;
 }
 
 // Multi-Symbol 2-Pair Decode for MODE_A_G2 (b_raw == 0):

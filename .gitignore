@@ -32,6 +32,7 @@ formal/*.olean
 *.safetensors
 *.pclq_rt
 *.bin
+!tables/pclq_n16k_*.bin
 rt_cache/
 rt_cache_overlay/
 

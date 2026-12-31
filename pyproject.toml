@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kumiko-runtime"
-version = "3.0.0"
-description = "Kumiko Runtime (krt) v3: Cross-GPU PCLQ inference runtime with Noesis-Halo Strict Total-O(1) memory, unified CUDA/OptiX spatial index, and Looped/MoE topology support"
+version = "4.0.0"
+description = "Kumiko Runtime (krt) v4: High-throughput cross-GPU PCLQ inference runtime with zero-loss MODE_D_NP4P1, CUDA-Graph speculative verification, 4-stage XOR-swizzled IGEMM, bundled lookup tables, and optional Noesis-Halo v2/v3 O(1) memory"
 readme = "README.md"
 license = "LicenseRef-MITNC-1.0"
 license-files = ["LICENSE", "NOTICE"]
@@ -21,7 +21,7 @@ dependencies = [
 [project.urls]
 Homepage = "https://github.com/Altena-Works/kumiko-runtime"
 Repository = "https://github.com/Altena-Works/kumiko-runtime"
-Documentation = "https://github.com/Altena-Works/kumiko-runtime/blob/main/docs/architecture_v3.md"
+Documentation = "https://github.com/Altena-Works/kumiko-runtime/blob/main/docs/architecture_v4.md"
 Issues = "https://github.com/Altena-Works/kumiko-runtime/issues"
 Changelog = "https://github.com/Altena-Works/kumiko-runtime/blob/main/CHANGELOG.md"
 

@@ -6,10 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [4.0.0] - 2027-01-01
+
 ### Added
-- OSS governance and community documentation (`CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md`, `CHANGELOG.md`, `CITATION.cff`).
-- Structured GitHub Issue Forms (`.github/ISSUE_TEMPLATE/`), `.editorconfig`, `.gitattributes`, and GitHub Actions CPU/Rust/hygiene CI (`.github/workflows/ci.yml`).
-- Links and citation metadata for the published [PCLQ v1.0 Preprint](https://github.com/Altena-Works/research/tree/main/pclq).
+- **Zero-Loss `MODE_D_NP4P1` (`rt_mode = 4`, default) & `MODE_C_BP3E4` (`rt_mode = 3`)**: OpenMP in-memory repacking (`pclq_rt_repack_g2_to_np4p1_cpu` / `pclq_rt_repack_g2_to_bp3e4_cpu`) absorbs the `neg` Polar plane and eliminates Huffman serial bitstream dependencies and LUT warp divergence with `0.000000` archive parity (`--weight-mode auto|np4p1|bp3e4|g2`).
+- **Precomputed 16 KB `ps_fast_tbl` (`build_fast_ps_polar_table`, `krt_engine_set_ps_fast_table`)**: Skips 74.4% zero-mask Polar words and replaces dynamic PDEP with a branchless 15-op shift-only table in `decode_polar_ps_only_warp_ldg<FAST_PS>`.
+- **CUDA-Graph `M = 2..8` Speculative Verification (`krt_engine_spec_step`)**: Fused `k_krt_streamk_np4p1_mbatch` (`MB ∈ {4, 8}`) + `k_krt_gqa_tree_split_combine` + GPU argmax (`32 B` H2D) paired with an **$O(1)$ incremental suffix `NgramPromptDrafter`** (`max_n=6`, `max_search_window=65536`, `< 0.02 ms/step`, `--speculative auto|ngram|none`, `--spec-max-draft 7`).
+- **Bundled PCLQ Lookup Tables (`tables/pclq_n16k_*.bin`) & `model_dir` Fallback**: Ships all 5 `DP160001` tables (`1.50`, `2.00`, `3.00`, `4.00`, `8.00` bpw; `2.35 MiB` total) via `.gitignore` exception `!tables/pclq_n16k_*.bin`, with `resolve_table_path()` falling back to `model_dir` and `model_dir/tables`.
+- **OpenAI Server Telemetry & Controls (`krt/serve_pclq_openai.py`)**: Added `--reasoning-effort`, `--audit-jsonl`, `POST /v1/reset_cache`, `speed_stats` in `/v1/health`, `stop` sequence handling, and `prompt_tokens_details.cached_tokens`.
+- **Formal Verification & Tests**: Expanded `formal/PclqRtInvariants.lean` to **18 axiom-clean Lean 4.36.0 theorems** (adding Theorems 16–18 for `MODE_D_NP4P1` sign absorption, carry-free `-31` SWAR bias, and speculative chain bounds), plus `tests/test_krt_v4_cpu.py`, `tests/test_krt_v4_gpu.py`, and `docs/architecture_v4.md`.
+- OSS governance, issue forms, citation metadata, and CI workflow (`.github/workflows/ci.yml` now verifying v2/v3/v4 CPU suites and bundled lookup tables).
+
+### Changed
+- **Prefill & Long-Context Kernels**: Upgraded `k_krt_igemm_v2_128x128` to a 4-stage `cp.async.cg` + 1-bit XOR-swizzled `ldmatrix.x4/x2` pipeline; raised unpack `Carveout` to `100` (4–6× higher occupancy); bypassed single-warp `R3 (M64)` tails; bumped default `prefill_chunk` to `1024`; scaled `kv_n_splits` to `32` on `>= 60` SM GPUs; and upgraded legacy `MODE_A_G2` to a 13-bit SMEM LUT with `USE_FW2` template separation and branchless 5-stage PDEP `expand_info_word`.
+- **Persisting L2 Policy (`csrc/krt_arch_hal.cuh`)**: Capped persisting L2 set-aside at `50%` of `max_persisting_l2` with `missProp = cudaAccessPropertyNormal` so active weight streams and unpacked INT8 tiles are never evicted as streaming accesses.
+- **Measured 30B Performance (RTX 5070 Ti, `Muse-Glimmer-1.5-30B-PCLQ` 4.00 bpw, FP8 KV, Q4 LM-Head, `14.19 GB` alloc)**: Pure `M=1` Decode `5.06 → 16.11 tok/s` (`@128`, `3.18×`) and `4.74 → 15.17 tok/s` (`@12K`, `3.20×`); Speculative Code-Edit Decode **`61.40 tok/s`** (`100%` exact greedy parity over 192 tokens); Prefill `M=1024` **`1,898 tok/s`** and `M=20` tail `~2,700 → 178.4 ms` (`~15.1×`).
 
 ## [3.0.0] - 2026-12-31
 

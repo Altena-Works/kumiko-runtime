@@ -3,7 +3,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo/logo-horizontal/kumiko-horizontal-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/logo/logo-horizontal/kumiko-horizontal-light.svg">
-    <img alt="KUMIKO — Kumiko Runtime (krt) v3" src="docs/assets/logo/logo-horizontal/kumiko-horizontal-light.svg" width="440">
+    <img alt="KUMIKO — Kumiko Runtime (krt) v4" src="docs/assets/logo/logo-horizontal/kumiko-horizontal-light.svg" width="440">
   </picture>
   <br><br>
   <strong>Cross-GPU, Hardware-Adaptive Single-GPU Inference Runtime for Polar-Coded Lattice Quantization (<code>N = 16,384</code>)</strong>
@@ -12,10 +12,11 @@
   <br><br>
   <a href="https://github.com/Altena-Works/kumiko-runtime/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/Altena-Works/kumiko-runtime/actions/workflows/ci.yml/badge.svg"></a>
   <a href="LICENSE"><img alt="License: MITNC-1.0" src="https://img.shields.io/badge/License-MITNC--1.0-0E2230.svg"></a>
-  <a href="formal/PclqRtInvariants.lean"><img alt="Lean 4.36.0: 15 Theorems" src="https://img.shields.io/badge/Lean%204.36.0-15%20Theorems-2B8A6E.svg"></a>
+  <a href="formal/PclqRtInvariants.lean"><img alt="Lean 4.36.0: 18 Theorems" src="https://img.shields.io/badge/Lean%204.36.0-18%20Theorems-2B8A6E.svg"></a>
   <a href="https://github.com/Altena-Works/research/tree/main/pclq"><img alt="Preprint: PCLQ v1.0" src="https://img.shields.io/badge/Preprint-PCLQ%20v1.0-3B73B9.svg"></a>
   <a href="https://huggingface.co/4ltena/Muse-Glimmer-1.5-30B-PCLQ"><img alt="Hugging Face: Muse-Glimmer-1.5-30B-PCLQ" src="https://img.shields.io/badge/Hugging%20Face-30B--PCLQ-E8A900.svg"></a>
   <br><br>
+  <a href="#whats-new-in-v4">What's New in v4</a> &nbsp;&middot;&nbsp;
   <a href="#overall-architecture">Architecture</a> &nbsp;&middot;&nbsp;
   <a href="#execution-regimes">Execution Regimes</a> &nbsp;&middot;&nbsp;
   <a href="#core-theory--algorithms">Core Theory</a> &nbsp;&middot;&nbsp;
@@ -23,18 +24,43 @@
   <a href="#quick-start">Quick Start</a> &nbsp;&middot;&nbsp;
   <a href="#repository-layout">Layout</a> &nbsp;&middot;&nbsp;
   <a href="#paper--citation">Paper</a> &nbsp;&middot;&nbsp;
-  <a href="#contributing--security">Contributing</a> &nbsp;&middot;&nbsp;
   <a href="#license">License</a>
   <br><br>
 </div>
 
 ---
 
-**Kumiko Runtime (`krt`) v3** executes **Polar-Coded Lattice Quantization (PCLQ, $N = 16{,}384$)** checkpoints on a single GPU with **0.000000 dB archive parity**, zero PyTorch eager layer overhead, and zero hardcoded GPU parameters. **By default, standalone PCLQ models run in pure Option 1 Full $O(T)$ Paged KV mode** with zero external memory dependencies; **`PCLQ × Noesis-Halo` (v2 & v3)** models and explicit `--memory-mode noesis_halo[_v2|_v3]` opt-ins seamlessly activate Strict Total-$O(1)$ memory alongside the **Unified Spatial Index Engine** (CUDA 2-Stage 128D IVF + optional OptiX RT-Core plugin), **Looped / Sparse MoE** topology primitives, and **15 axiom-clean Lean 4 formal proofs**.
+**Kumiko Runtime (`krt`) v4** executes **Polar-Coded Lattice Quantization (PCLQ, $N = 16{,}384$)** checkpoints on a single GPU with **0.000000 dB archive parity**, zero PyTorch eager layer overhead, and bundled lookup tables (`tables/pclq_n16k_*.bin`, zero external table downloads). Building on v3's 4-layer architecture (Option 1 Full $O(T)$ Paged KV default + optional **Noesis-Halo v2/v3** Strict Total-$O(1)$ memory, Unified Spatial Index Engine, and Looped/MoE primitives), **v4 introduces zero-loss `MODE_D_NP4P1` single-plane Polar kernels, precomputed 16 KB `ps_fast_tbl` PDEP tables, 4-stage XOR-swizzled `ldmatrix` IGEMM, and CUDA-Graph `M = 2..8` speculative verification with an $O(1)$ incremental N-gram drafter**, backed by **18 axiom-clean Lean 4 formal proofs**.
 
 | Codec & Parity | Cross-GPU Portability | Long-Context Memory (Selectable) | Formal Guarantees |
 | :--- | :--- | :--- | :--- |
-| **PCLQ ($N = 16{,}384$)**<br>$G_4 \otimes G_{4096}$, 0-ANS / 0-Mul<br>`0.000000 dB` exact decode | **5-Arch Fatbin + PTX**<br>`sm_80 / 86 / 89 / 90a / 120`<br>`+ compute_80`, 0 spills | **Default: Full $O(T)$ Paged KV**<br>`BF16 / FP8 / INT8 / Q4_0` + 2-Stage 128D Pruner<br>**Optional: Noesis-Halo v2 / v3** ($O(1)$) | **15 Lean 4 Theorems**<br>0 warnings, 0 `sorry`<br>standard axioms only |
+| **PCLQ ($N = 16{,}384$)**<br>Zero-loss `MODE_D_NP4P1` / `BP3E4` / `G2`<br>`0.000000 dB` exact decode + bundled `tables/` | **5-Arch Fatbin + PTX**<br>`sm_80 / 86 / 89 / 90a / 120`<br>`+ compute_80`, CUDA-Graph `M=1` & `M=2..8` | **Default: Full $O(T)$ Paged KV**<br>`BF16 / FP8 / INT8 / Q4_0`, 32-split Decode<br>**Optional: Noesis-Halo v2 / v3** ($O(1)$) | **18 Lean 4 Theorems**<br>0 warnings, 0 `sorry`<br>standard axioms only |
+
+---
+
+## What's New in v4
+
+- **Zero-Loss `MODE_D_NP4P1` (`rt_mode = 4`, default) & `MODE_C_BP3E4` (`rt_mode = 3`)**: OpenMP in-memory repack eliminates Huffman serial bitstream dependencies, LUT warp divergence, and the second (`neg`) Polar plane via exact sign absorption $w = (4c_4 + 2\cdot ps_{\text{pol}} - 31) + 4\,dk_{\text{esc}}$ (`max_diff = 0.000000`, Lean 4 Theorems 16–17).
+- **Precomputed 16 KB `ps_fast_tbl` & Compact `< 14 KiB` SASS**: Skips 74.4% zero-mask Polar words completely and replaces dynamic PDEP with a 15-op shift-only table; dynamic `sk_stride` scales narrow layers to 24–32 warps/SM.
+- **CUDA-Graph `M = 2..8` Speculative Verification (`--speculative auto`)**: Fused `k_krt_streamk_np4p1_mbatch` + `k_krt_gqa_tree_split_combine` + GPU argmax (`32 B` H2D) paired with an **$O(1)$ incremental suffix N-gram drafter** (`< 0.02 ms/step`), delivering exact token-for-token greedy parity.
+- **Prefill & Long-Context Upgrades**: 4-stage `cp.async.cg` + 1-bit XOR-swizzled `ldmatrix` IGEMM (`k_krt_igemm_v2_128x128`), Unpack `Carveout = 100`, `R3 (M64)` tail bypass, `prefill_chunk = 1024`, Persisting L2 `missProp = Normal` (50% cap), `kv_n_splits = 32`, and 13-bit SMEM LUT for legacy `MODE_A_G2`.
+- **Self-Contained Bundled Lookup Tables**: Ships all 5 `DP160001` tables (`tables/pclq_n16k_{1p50,2p00,3p00,4p00,8p00}b.bin`, `2.35 MiB` total) plus automatic `model_dir` fallback.
+
+### Measured 30B Single-GPU Performance (`Muse-Glimmer-1.5-30B-PCLQ`, 4.00 bpw, $L=16$, 52 Layers)
+
+Measured on a single **RTX 5070 Ti (`sm_120`, 16 GB VRAM)** with `FP8` Paged KV (`max_seq = 24,576`), `Q4_0` LM-Head, and default `MODE_D_NP4P1` (`14.19 GB` allocated / `14.41 GB` reserved):
+
+| Workload | `krt` v3 (`MODE_A_G2`) | **`krt` v4 (`MODE_D_NP4P1`)** | Speedup |
+| :--- | :---: | :---: | :---: |
+| **Pure `M=1` Decode `@ctx=128`** (CUDA Graph) | `5.06 tok/s` (`197.5 ms`) | **`16.11 tok/s` (`62.08 ms`)** | **`3.18×`** |
+| **Pure `M=1` Decode `@ctx=12,288`** (CUDA Graph) | `4.74 tok/s` (`211.1 ms`) | **`15.17 tok/s` (`65.90 ms`)** | **`3.20×`** |
+| **12K Context KV Attention Overhead** | `+13.6 ms/tok` | **`+3.82 ms/tok`** | **`3.56×` lower** |
+| **Speculative Decode (Code Refactor, 192 tok, 100% exact)** | `5.06 tok/s` | **`61.40 tok/s`** (`165` acc / `24` steps) | **`12.1×`** (`3.83×` vs v4 `M=1`) |
+| **Prefill Tail `M=20`** | `~2,700 ms` (`~7.4 tok/s`) | **`178.44 ms` (`112.08 tok/s`)** | **`~15.1×`** |
+| **Prefill `M=512` / `M=1,024` / `M=2,048`** | `~660–785 tok/s` | **`1,646` / `1,898` / `1,739 tok/s`** | **`2.2–2.9×`** |
+| **Prefill `M=12,288`** | `~660–730 tok/s` | **`1,321 tok/s` (`9.30 s`)** | **`~1.9–2.0×`** |
+
+*(See [`docs/architecture_v4.md`](docs/architecture_v4.md) for the full kernel & math specification.)*
 
 ---
 
@@ -63,10 +89,9 @@ At initialization, `krt_probe_device_profile` (`csrc/krt_arch_hal.cuh`) inspects
 | Regime | Batch `M` | Primary Kernels | Key v2 Capabilities |
 | :--- | :---: | :--- | :--- |
 | **Input Prep** | Any `M` | `k_krt_prep_i8_blk`, `k_krt_prep_multi_i8_blk`, `k_krt_postnorm_res_add` | SMEM-adaptive 2-pass Hadamard $Q_L$ (`FP32` SMEM → `FP16` SMEM up to `K = 49,152` → L2-tiled fallback); centered (`1+w`) & standard RMSNorm |
-| **R1: Decode** | `M = 1` | `k_krt_streamk_multi_m1` | 1-warp/CTA Persistent Stream-K (0% wave quantization, single-kernel deterministic barrier reduction, 0 float `atomicAdd`, 0 extra reduce kernel) + 4 auto-tuned LUT backends (`SMEM`, `Reg-L0+SMEM`, `L1Tex`, `SMEM+TMU Dual-Port`) + 0-bitstream-change **Multi-Symbol 2-Pair 10-bit LUT** |
-| **R2: Speculative** | `M = 2..16` | `k_krt_mma_m16` | On-the-fly Tensor Core `mma.m16n8k32.s8` verifying 2–16 draft tokens in ~1× weight bandwidth with zero-VRAM N-gram / Prompt-Lookup drafting |
-| **R3: Medium Batch** | `M = 17..64` | `k_krt_fused_mma_m64` | Fused on-the-fly SMEM-panel TC MMA (zero global DRAM unpack write/read round-trip) |
-| **R4: Prefill** | `M > 64` | `k_krt_unpack_nk` + `k_krt_igemm_v2_128x128` | `128×128` 3-stage `cp.async.cg` software pipeline + zero-bank-conflict 48B-stride SMEM + L2 Z-order CTA swizzling (`GROUP_M = 8`) + per-tile scaling |
+| **R1: Decode** | `M = 1` | `k_krt_streamk_np4p1_m1`, `k_krt_streamk_bp3e4_m1`, `k_krt_streamk_multi_m1` | Default zero-loss `MODE_D_NP4P1` (`<14 KiB` SASS, 16 KB `ps_fast_tbl`, dynamic `sk_stride`, 24–32 warps/SM) + `MODE_C_BP3E4` + legacy `MODE_A_G2` (13-bit SMEM LUT & 4 auto-tuned LUT backends) |
+| **R2: Speculative** | `M = 2..8` (`..16`) | `k_krt_streamk_np4p1_mbatch`, `k_krt_gqa_tree_split_combine`, `k_krt_mma_m16` | CUDA-Graph-captured `krt_engine_spec_step` verifying 2–8 draft tokens in 1× `NP4P1` weight pass + GPU argmax (`32 B` H2D) with $O(1)$ incremental N-gram / Prompt-Lookup drafter |
+| **R3 / R4: Prefill** | `M > 8` | `k_krt_unpack_np4p1_nk` + `k_krt_igemm_v2_128x128` | Unpack `Carveout = 100` (carry-free `-31` SWAR) + 4-stage `cp.async.cg` + 1-bit XOR SMEM swizzle + `ldmatrix.x4/x2` + 1-sync/K-step + L2 Z-order CTA swizzling (`GROUP_M = 8`, `prefill_chunk = 1024`) |
 | **LM-Head & Argmax** | Any `M` | `k_krt_q4_lmhead_softcap`, `k_krt_int8_lmhead_softcap`, `k_krt_argmax_f32` | Zero-borrow `Q4_0` group-64 DP4A (`0.68 GiB` vs `1.25 GiB` INT8) + fused `output_multiplier` / `softcap * tanh` + deterministic GPU Argmax |
 
 ---
@@ -95,7 +120,7 @@ At initialization, `krt_probe_device_profile` (`csrc/krt_arch_hal.cuh`) inspects
 
 ## Formal Verification
 
-All 15 invariants in [formal/PclqRtInvariants.lean](formal/PclqRtInvariants.lean) compile with **0 warnings**, **0 `sorry` / `admit` / `native_decide`**, and standard Lean 4 kernel axioms only (`propext`, `Classical.choice`, `Quot.sound`):
+All 18 invariants in [formal/PclqRtInvariants.lean](formal/PclqRtInvariants.lean) compile with **0 warnings**, **0 `sorry` / `admit` / `native_decide`**, and standard Lean 4 kernel axioms only (`propext`, `Classical.choice`, `Quot.sound`):
 
 | # | Theorem | Proven Guarantee |
 | :-: | :--- | :--- |
@@ -110,6 +135,9 @@ All 15 invariants in [formal/PclqRtInvariants.lean](formal/PclqRtInvariants.lean
 | 11–13 | `halo_working_desk_o1_bound`, `halo_ring_write_slot_exact`, `halo_multiplicity_conservation` | Strict $O(1)$ Working Desk disjointness, circular ring write bounds, and exact `+\log(m_r)` conservation |
 | 14 | `spatial_index_double_buffer_race_free` | Race-free async double-buffer active/write slot disjointness (`active ≠ write`) |
 | 15 | `swa_ring_no_collision` | Collision-free SWA circular ring (`C >= W + M`) for Hybrid SWA+Global models in Strict $O(1)$ mode |
+| 16 | `np4p1_neg_absorption_exact` | Exact sign-plane absorption & escape splitting in `MODE_D_NP4P1` (`(4*c4 + 2*ps_pol - 31) + 4*dk = w`) |
+| 17 | `np4p1_swar_bias31_no_carry` | Carry-free SWAR signed-bias `-31` trick (`(u + 97) ^ 128 == u - 31`, `u + 97 < 256`) |
+| 18 | `spec_chain_greedy_bounds` | Speculative greedy verification forward progress and bounded KV writes (`1 <= emitted <= K + 1`) |
 
 ---
 
@@ -132,32 +160,34 @@ bash scripts/build_linux.sh
 ### 2. Verify (CPU, Lean 4 & GPU Parity)
 
 ```bash
-# 1. CPU-only unit, bundle detection & invariant suites (0 bytes VRAM)
+# 1. CPU-only unit, bundled-table, bundle detection & invariant suites (0 bytes VRAM)
 python tests/test_krt_v2_cpu.py
 python tests/test_krt_v3_cpu.py
+python tests/test_krt_v4_cpu.py
 python -m krt.serve_pclq_openai --selftest
 
-# 2. Lean 4 formal proofs (15 theorems, 0 warnings, standard axioms only)
+# 2. Lean 4 formal proofs (18 theorems, 0 warnings, standard axioms only)
 cd formal && lake env lean PclqRtInvariants.lean
 
-# 3. GPU kernel, Pure C++ Engine v3 & Gate RT-0 parity suites
+# 3. GPU kernel, Pure C++ Engine v3/v4, Speculative Graph & Gate RT-0 parity suites
 python tests/test_krt_v2_gpu.py
 python tests/test_krt_v3_gpu.py
+python tests/test_krt_v4_gpu.py
 ```
 
 ### 3. Launch OpenAI-Compatible Server (`krt-serve`)
 
-Standalone PCLQ models default automatically to Full $O(T)$ Paged KV (`--memory-mode auto` → `full`). `PCLQ × Noesis-Halo` bundles auto-activate Noesis-Halo v2/v3, or pass `--memory-mode noesis_halo_v3` explicitly to run any PCLQ model in Strict Total-$O(1)$ mode:
+Standalone PCLQ models default automatically to Full $O(T)$ Paged KV (`--memory-mode auto` → `full`), `MODE_D_NP4P1` (`--weight-mode auto`), CUDA-Graph speculative verification (`--speculative auto`), and bundled lookup tables (`tables/pclq_n16k_*.bin` + `model_dir` fallback). `PCLQ × Noesis-Halo` bundles auto-activate Noesis-Halo v2/v3, or pass `--memory-mode noesis_halo_v3` explicitly to run any PCLQ model in Strict Total-$O(1)$ mode:
 
 ```bash
-# Default: Standalone PCLQ model (Full O(T) Paged KV, zero Noesis-Halo dependency)
+# Default: Standalone PCLQ model (Full O(T) Paged KV + NP4P1 + CUDA-Graph Speculative)
 krt-serve \
   --model-dir /path/to/pclq-ckpt \
   --base-dir  /path/to/base-model \
   --kv-dtype fp8 \
   --lm-head-dtype q4 \
-  --lut-backend auto \
-  --speculative ngram \
+  --weight-mode auto \
+  --speculative auto \
   --max-seq 32768
 
 # Optional: PCLQ x Noesis-Halo v3 (auto-detected on Halo bundles, or explicit opt-in)
@@ -171,14 +201,16 @@ krt-serve \
 
 | Flag | Default | Options / Description |
 | :--- | :---: | :--- |
+| `--weight-mode` | `auto` | `auto` (`np4p1`, fastest, zero-loss), `np4p1`, `bp3e4`, `g2` (minimal VRAM, 13-bit LUT) |
+| `--speculative` | `auto` | `auto` (enables $O(1)$ N-gram + CUDA-Graph `M=2..8` on `NP4P1` Full $O(T)$), `ngram`, `none` (`--spec-max-draft 7`) |
 | `--memory-mode` | `auto` | `auto` (`full` for standalone PCLQ; `noesis_halo_v2`/`v3` on Halo bundles), `full`, `noesis_halo`, `noesis_halo_v2`, `noesis_halo_v3` |
 | `--kv-dtype` | `fp8` | `bf16`, `fp8`, `int8`, `q4` — Paged KV element format (both Full $O(T)$ and Halo Tier-0 Desk) |
 | `--lm-head-dtype` | `q4` | `q4` (zero-borrow group-64 DP4A, `0.68 GiB`) or `int8` (`1.25 GiB`) |
 | `--lut-backend` | `auto` | `auto` (20-ms cached micro-autotuner), `smem`, `regl0`, `l1tex`, `dual`, `4w_smem`, `4w_l1tex`, `4w_dual` |
-| `--speculative` | `none` | `none` or `ngram` (zero-VRAM Prompt-Lookup / N-gram drafter, `--spec-max-draft 5`, Full $O(T)$ mode) |
 | `--sparse-kv-topk` | `0` | `0` = full dense $O(T)$ attention; `> 0` enables Option 1 Key-Centroid + 2-Stage 128D page pruning |
 | `--noesis-halo-gist` / `--halo-v3-lattice` / `--tier4-index` | `auto` / `off` | Optional `noesis_halo_gist` SafeTensors path, v3 `EpistemicCrystalLattice` bridge, and GPU Tier-4 `FilteredAnnIndex` sidecar |
-| `--max-seq` / `--prefill-chunk` | `32768` / `512` | Maximum sequence context (Full $O(T)$ mode) and chunked prefill block size |
+| `--max-seq` / `--prefill-chunk` | `32768` / `1024` | Maximum sequence context (Full $O(T)$ mode) and chunked prefill block size |
+| `--reasoning-effort` / `--audit-jsonl` | `medium` / `None` | Default reasoning effort (`low/medium/high/xhigh`) and optional per-request JSONL speed/audit log |
 
 ---
 
@@ -213,8 +245,10 @@ kumiko-runtime/
 │   ├── pclq_runtime.py             # KumikoRuntime v3 (Standalone Full O(T) default + optional Halo v2/v3)
 │   └── serve_pclq_openai.py        # OpenAI-compatible HTTP server (`krt-serve`)
 ├── formal/
-│   ├── PclqRtInvariants.lean       # 15 axiom-clean Lean 4 formal proofs (v1 + v2 + v3)
+│   ├── PclqRtInvariants.lean       # 18 axiom-clean Lean 4 formal proofs (v1 + v2 + v3 + v4)
 │   └── lean-toolchain              # Pinned Lean 4 toolchain
+├── tables/
+│   └── pclq_n16k_*.bin             # Bundled DP160001 lookup tables (1.50/2.00/3.00/4.00/8.00 bpw)
 ├── rust/
 │   ├── Cargo.toml                  # AVX-512 VNNI CPU companion crate
 │   └── src/bin/pclq_cpu_gemv.rs    # Cold-L3 parity & throughput benchmark
@@ -222,11 +256,14 @@ kumiko-runtime/
 │   ├── test_krt_v2_cpu.py          # v2 CPU-only unit & invariant verification suite
 │   ├── test_krt_v2_gpu.py          # v2 GPU kernel & C++ engine parity suite
 │   ├── test_krt_v3_cpu.py          # v3 CPU-only Halo v2/v3 bundle, ABI & invariance suite
-│   └── test_krt_v3_gpu.py          # v3 GPU Halo, SWA ring, MoE & Gate RT-0 parity suite
+│   ├── test_krt_v3_gpu.py          # v3 GPU Halo, SWA ring, MoE & Gate RT-0 parity suite
+│   ├── test_krt_v4_cpu.py          # v4 CPU-only bundled tables, ps_fast_tbl, O(1) N-gram & NP4P1 algebra suite
+│   └── test_krt_v4_gpu.py          # v4 GPU NP4P1/BP3E4 parity & CUDA-Graph M=2..8 spec_step suite
 ├── docs/
 │   ├── architecture_v1.md          # v1 architecture specification
 │   ├── architecture_v2.md          # v2 cross-GPU architecture specification
 │   ├── architecture_v3.md          # v3 unified architecture (Halo v2/v3, Spatial Index, Looped/MoE)
+│   ├── architecture_v4.md          # v4 high-throughput engine (NP4P1, ps_fast_tbl, 4-stage IGEMM, Spec Graph)
 │   ├── architecture_memory_rt_and_noesis.md # Orthogonal 4-layer memory, RT Core & quantization design
 │   ├── assets/logo/                # Official Kumiko vector brand assets (20 SVGs, light/dark/mono)
 │   └── figures/                    # Vector SVG + 2x PNG architecture & theory diagrams
@@ -334,10 +371,11 @@ Official Kumiko Runtime vector logos are bundled under [`docs/assets/logo/`](doc
   </picture>
   <br>
   <sub>
+    <a href="docs/architecture_v4.md">Architecture v4</a> &nbsp;&middot;&nbsp;
     <a href="docs/architecture_v3.md">Architecture v3</a> &nbsp;&middot;&nbsp;
     <a href="docs/architecture_memory_rt_and_noesis.md">Memory / RT / Noesis Design</a> &nbsp;&middot;&nbsp;
     <a href="https://github.com/Altena-Works/research/tree/main/pclq">PCLQ Preprint</a> &nbsp;&middot;&nbsp;
-    <a href="formal/PclqRtInvariants.lean">Lean 4 Proofs (15)</a> &nbsp;&middot;&nbsp;
+    <a href="formal/PclqRtInvariants.lean">Lean 4 Proofs (18)</a> &nbsp;&middot;&nbsp;
     <a href="CONTRIBUTING.md">Contributing</a> &nbsp;&middot;&nbsp;
     <a href="SECURITY.md">Security</a> &nbsp;&middot;&nbsp;
     <a href="CHANGELOG.md">Changelog</a> &nbsp;&middot;&nbsp;

@@ -67,14 +67,20 @@ try:
         SpecDrafter,
         build_chain_tree_mask,
         verify_draft_chain_greedy,
+        verify_draft_chain_greedy_from_preds,
         verify_draft_chain_sampled,
     )
     from .pclq_math import make_s2_signs
     from .pclq_muse_io import MUSE_PROJ_SPECS, ShardWeightLoader
     from .pclq_rt_format import (
         MODE_A_G2,
+        MODE_C_BP3E4,
+        MODE_D_NP4P1,
+        build_fast_ps_polar_table,
         build_multisym_g2_lut,
         build_reg_lut32_from_fast_w,
+        repack_pclq_rt_g2_to_bp3e4,
+        repack_pclq_rt_g2_to_np4p1,
         transcode_proj_to_pclq_rt,
     )
 except ImportError:
@@ -106,14 +112,20 @@ except ImportError:
         SpecDrafter,
         build_chain_tree_mask,
         verify_draft_chain_greedy,
+        verify_draft_chain_greedy_from_preds,
         verify_draft_chain_sampled,
     )
     from pclq_math import make_s2_signs
     from pclq_muse_io import MUSE_PROJ_SPECS, ShardWeightLoader
     from pclq_rt_format import (
         MODE_A_G2,
+        MODE_C_BP3E4,
+        MODE_D_NP4P1,
+        build_fast_ps_polar_table,
         build_multisym_g2_lut,
         build_reg_lut32_from_fast_w,
+        repack_pclq_rt_g2_to_bp3e4,
+        repack_pclq_rt_g2_to_np4p1,
         transcode_proj_to_pclq_rt,
     )
 
@@ -207,6 +219,7 @@ class PclqPolarConstPool:
     def __init__(self, dev: torch.device):
         self.dev = dev
         self._pol: dict[tuple[float, int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+        self._fast_ps: dict[tuple[float, int, int], torch.Tensor] = {}
         self._dec: dict[tuple[float, int, int, int], dict[str, Any]] = {}
 
     def get_polar(self, rt_proj: dict) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -218,6 +231,16 @@ class PclqPolarConstPool:
                 rt_proj["prefix_popc_T"].to(self.dev).contiguous(),
             )
         return self._pol[key]
+
+    def get_fast_ps_tbl(self, rt_proj: dict) -> torch.Tensor:
+        key = (round(float(rt_proj["rate"]), 2), int(rt_proj["blk_k"]), int(rt_proj["blk_n"]))
+        if key not in self._fast_ps:
+            im = rt_proj["info_mask_T"].numpy() if hasattr(rt_proj["info_mask_T"], "numpy") else np.asarray(rt_proj["info_mask_T"])
+            di = rt_proj["dither_T"].numpy() if hasattr(rt_proj["dither_T"], "numpy") else np.asarray(rt_proj["dither_T"])
+            pp = rt_proj["prefix_popc_T"].numpy() if hasattr(rt_proj["prefix_popc_T"], "numpy") else np.asarray(rt_proj["prefix_popc_T"])
+            tbl_np, _ = build_fast_ps_polar_table(im, di, pp)
+            self._fast_ps[key] = torch.from_numpy(tbl_np).to(self.dev).contiguous()
+        return self._fast_ps[key]
 
     def get_dec_gpu(self, rt_proj: dict) -> dict[str, Any]:
         rt_mode = int(rt_proj["rt_mode"])
@@ -404,7 +427,16 @@ class PclqLinear(nn.Module):
             )
             return y_out.view(*orig_shape, self.out_features)
 
-        if M <= 16 and self.b_raw == 0:
+        if self.rt_mode in (MODE_C_BP3E4, MODE_D_NP4P1) and M <= 3:
+            for m in range(M):
+                launch_krt_streamk_multi_m1_py(
+                    [self], xq[m : m + 1].unsqueeze(0), xsc[m : m + 1].unsqueeze(0), [y_out[m : m + 1]], sc,
+                    lut_mode=self.lut_mode, num_sms=self.num_sms, ctas_per_sm=self.ctas_per_sm,
+                    enable_multisym_lut=False, stream=stream,
+                )
+            return y_out.view(*orig_shape, self.out_features)
+
+        if self.rt_mode not in (MODE_C_BP3E4, MODE_D_NP4P1) and M <= 8 and self.b_raw == 0:
             self.lib.launch_pclq_mma_m16(
                 self.rt_buf.data_ptr(), self.tile_off_16b.data_ptr(),
                 self.info_mask_T.data_ptr(), self.dither_T.data_ptr(), self.prefix_popc_T.data_ptr(),
@@ -418,21 +450,6 @@ class PclqLinear(nn.Module):
             )
             self._apply_outliers(xq, xsc, y_out, M, stream)
             return y_out.view(*orig_shape, self.out_features)
-
-        if M <= 64 and self.b_raw == 0 and hasattr(self.lib, "launch_krt_fused_mma_m64"):
-            rc = self.lib.launch_krt_fused_mma_m64(
-                self.rt_buf.data_ptr(), self.tile_off_16b.data_ptr(),
-                self.info_mask_T.data_ptr(), self.dither_T.data_ptr(), self.prefix_popc_T.data_ptr(),
-                d["fw0"].data_ptr(), d["fl0"].data_ptr(), d["fw1"].data_ptr(), d["fl1"].data_ptr(),
-                d["fc0_np"].ctypes.data, d["fi0_np"].ctypes.data, d["cl0_np"].ctypes.data, d["ml0"], d["sp0"].data_ptr(),
-                d["fc1_np"].ctypes.data, d["fi1_np"].ctypes.data, d["cl1_np"].ctypes.data, d["ml1"], d["sp1"].data_ptr(),
-                xq.data_ptr(), xsc.data_ptr(), self.sv_f32.data_ptr(), y_out.data_ptr(),
-                self.rt_mode, self.blk_k, d["is_rle0"], d["is_rle1"],
-                M, self.out_features, self.n_kblk, self.k0, self.max_tile_bytes, stream,
-            )
-            if rc == 0:
-                self._apply_outliers(xq, xsc, y_out, M, stream)
-                return y_out.view(*orig_shape, self.out_features)
 
         if self.b_raw == 0:
             w_i8 = sc.w_i8[: self.out_features * self.in_features].view(self.out_features, self.in_features)
@@ -1000,8 +1017,10 @@ class KumikoRuntime:
         lut_backend: str = "auto",
         enable_multisym_lut: bool | str = "auto",
         sparse_kv_topk_pages: int = 0,
-        max_prefill_chunk: int = 512,
+        max_prefill_chunk: int = 1024,
         autotune: bool = True,
+        fast_bp3e4: bool | None = None,
+        weight_mode: str = "auto",
         memory_mode: str = "auto",
         noesis_halo_lib: Path | str | None = None,
         noesis_halo_gist_path: Path | str | None = None,
@@ -1019,6 +1038,18 @@ class KumikoRuntime:
         self.enable_multisym_lut = enable_multisym_lut
         self.sparse_kv_topk_pages = int(sparse_kv_topk_pages)
         self.max_prefill_chunk = int(max_prefill_chunk)
+        wm_env = os.environ.get("KRT_WEIGHT_MODE", "").strip().lower()
+        wm = wm_env if wm_env else str(weight_mode or "auto").strip().lower()
+        if wm == "auto":
+            if fast_bp3e4 is False or os.environ.get("KRT_DISABLE_BP3E4", "0") == "1":
+                wm = "g2"
+            else:
+                wm = "np4p1"
+        if wm not in ("np4p1", "bp3e4", "g2"):
+            raise ValueError(f"Unsupported weight_mode={wm!r}; use auto|np4p1|bp3e4|g2")
+        self.weight_mode = wm
+        self.fast_np4p1 = wm == "np4p1"
+        self.fast_bp3e4 = wm == "bp3e4"
         self.noesis_halo_lib = noesis_halo_lib
         self.noesis_halo_config = dict(noesis_halo_config or {})
         self.enable_v3_lattice = enable_v3_lattice
@@ -1083,17 +1114,18 @@ class KumikoRuntime:
         del l00_peek
 
         # Resolve LUT backend (explicit or probed/cached autotune)
+        self._tune_key = f"rate_{self.rate:.2f}_{self.weight_mode}"
         if lut_backend in LUT_NAME_TO_ID:
             self.lut_mode = LUT_NAME_TO_ID[lut_backend]
-            self.ctas_per_sm = int(self.profile["m1_ctas_per_sm"])
+            self.ctas_per_sm = 24 if (self.fast_np4p1 or self.fast_bp3e4) else int(self.profile["m1_ctas_per_sm"])
         else:
-            cached = load_cached_tuning(self.profile, f"rate_{self.rate:.2f}")
+            cached = load_cached_tuning(self.profile, self._tune_key)
             if cached is not None:
                 self.lut_mode = int(cached["lut_mode"])
                 self.ctas_per_sm = int(cached["ctas_per_sm"])
             else:
                 self.lut_mode = int(self.profile["default_lut_backend"])
-                self.ctas_per_sm = int(self.profile["m1_ctas_per_sm"])
+                self.ctas_per_sm = 24 if (self.fast_np4p1 or self.fast_bp3e4) else int(self.profile["m1_ctas_per_sm"])
 
         max_proj_elems = self.text_cfg.intermediate_size * self.text_cfg.hidden_size
         self.scratch = PclqSharedScratch(
@@ -1157,6 +1189,7 @@ class KumikoRuntime:
                         pd, verify=False,
                         proj_overlay=(ly_ov["projs"].get(k) if ly_ov is not None else None),
                         tables_dir=tables_dir,
+                        fallback_dirs=(self.model_dir, self.model_dir / "tables"),
                     )
                     for k, pd in ld_layer["projs"].items()
                 }
@@ -1169,35 +1202,54 @@ class KumikoRuntime:
                 del ld_layer
 
             norms_gpu = {nk: nv.to(dev, torch.bfloat16).contiguous() for nk, nv in rt_layer["norms"].items()}
-            projs_li = [
-                PclqLinear(
-                    rt_layer["projs"][f"{blk}.{pn}"], self.lib, self.scratch, self.const_pool, dev,
-                    lut_mode=self.lut_mode, enable_multisym_lut=self.enable_multisym_lut,
-                    num_sms=self.profile["num_sms"], ctas_per_sm=self.ctas_per_sm,
+            projs_li = []
+            for blk, pn in MUSE_PROJ_SPECS:
+                rp = rt_layer["projs"][f"{blk}.{pn}"]
+                if self.fast_np4p1 and int(rp["rt_mode"]) == MODE_A_G2 and int(rp["b_raw"]) == 0:
+                    self.const_pool.get_fast_ps_tbl(rp)
+                    rp = repack_pclq_rt_g2_to_np4p1(rp, verify=False)
+                elif self.fast_bp3e4 and int(rp["rt_mode"]) == MODE_A_G2 and int(rp["b_raw"]) == 0:
+                    rp = repack_pclq_rt_g2_to_bp3e4(rp, verify=False)
+                projs_li.append(
+                    PclqLinear(
+                        rp, self.lib, self.scratch, self.const_pool, dev,
+                        lut_mode=self.lut_mode, enable_multisym_lut=self.enable_multisym_lut,
+                        num_sms=self.profile["num_sms"], ctas_per_sm=self.ctas_per_sm,
+                    )
                 )
-                for blk, pn in MUSE_PROJ_SPECS
-            ]
             self.layer_norms.append(norms_gpu)
             self.layer_projs.append(projs_li)
             del rt_layer
 
-        # Optional 20-ms first-run micro-autotuner for LUT backend on unseen GPUs
-        if autotune and lut_backend == "auto" and load_cached_tuning(self.profile, f"rate_{self.rate:.2f}") is None:
+        # Optional 20-ms first-run micro-autotuner for LUT backend / occupancy on unseen GPUs
+        if autotune and lut_backend == "auto" and load_cached_tuning(self.profile, self._tune_key) is None:
             self._run_micro_autotuner()
 
         # Build Pure C++/CUDA Layer Engine handle
         self._engine_handle: int | None = None
         self._build_cpp_engine()
 
+        self._spec_graphs: dict[tuple[int, int, int], torch.cuda.CUDAGraph] = {}
+        self._spec_emb_buf: torch.Tensor | None = None
+        self._spec_pos_gpu: torch.Tensor | None = None
+        self._spec_prefix_gpu: torch.Tensor | None = None
+        self._spec_mask_gpu: torch.Tensor | None = None
+        self._spec_toks_gpu: torch.Tensor | None = None
+
         gc.collect()
         torch.cuda.empty_cache()
         self.load_s = round(time.time() - t0, 2)
         self.vram_gb = round(torch.cuda.memory_allocated(dev) / (1024**3), 3)
+        p0_mode = self.layer_projs[0][0].rt_mode if self.layer_projs else -1
+        mode_tag = (
+            "np4p1" if p0_mode == MODE_D_NP4P1
+            else ("bp3e4" if p0_mode == MODE_C_BP3E4 else LUT_ID_TO_NAME.get(self.lut_mode, self.lut_mode))
+        )
         print(
-            f"[krt v3] Loaded {self.model_dir.name} ({self.rate:.2f}b) on {self.profile['gpu_name']} "
+            f"[krt v4] Loaded {self.model_dir.name} ({self.rate:.2f}b) on {self.profile['gpu_name']} "
             f"(sm_{self.profile['cc']}, {self.profile['num_sms']} SMs, L2={self.profile['l2_bytes']//(1024**2)} MiB) "
             f"in {self.load_s:.1f}s | VRAM={self.vram_gb:.2f} GB | mem={self.memory_mode} kv={self.kv_dtype} "
-            f"lm={self.lm_head_dtype} lut={LUT_ID_TO_NAME.get(self.lut_mode, self.lut_mode)} "
+            f"lm={self.lm_head_dtype} mode={mode_tag} cps={self.ctas_per_sm} pf_chunk={self.max_prefill_chunk} "
             f"multisym={self.enable_multisym_lut}",
             flush=True,
         )
@@ -1210,30 +1262,32 @@ class KumikoRuntime:
         best_cfg = (self.lut_mode, self.ctas_per_sm)
         ev0 = torch.cuda.Event(enable_timing=True)
         ev1 = torch.cuda.Event(enable_timing=True)
-        for lm in (0, 2, 3, 4, 5, 6):
-            cps_opts = (2, 3, 4) if lm < 4 else (8, 12, 16)
-            for cps in cps_opts:
-                probe_proj.lut_mode = lm
-                probe_proj.ctas_per_sm = cps
-                for _ in range(3):
-                    _ = probe_proj(x_probe)
-                torch.cuda.synchronize(self.dev)
-                ev0.record()
-                for _ in range(8):
-                    _ = probe_proj(x_probe)
-                ev1.record()
-                ev1.synchronize()
-                us = ev0.elapsed_time(ev1) * 1000.0 / 8.0
-                if us < best_us:
-                    best_us = us
-                    best_cfg = (lm, cps)
+        if probe_proj.rt_mode in (MODE_C_BP3E4, MODE_D_NP4P1):
+            sweep = [(4, cps) for cps in (16, 20, 24, 28, 32)]
+        else:
+            sweep = [(lm, cps) for lm in (0, 2, 3, 4, 5, 6) for cps in ((2, 3, 4) if lm < 4 else (8, 12, 16))]
+        for lm, cps in sweep:
+            probe_proj.lut_mode = lm
+            probe_proj.ctas_per_sm = cps
+            for _ in range(3):
+                _ = probe_proj(x_probe)
+            torch.cuda.synchronize(self.dev)
+            ev0.record()
+            for _ in range(8):
+                _ = probe_proj(x_probe)
+            ev1.record()
+            ev1.synchronize()
+            us = ev0.elapsed_time(ev1) * 1000.0 / 8.0
+            if us < best_us:
+                best_us = us
+                best_cfg = (lm, cps)
         self.lut_mode, self.ctas_per_sm = best_cfg
         for lp in self.layer_projs:
             for p in lp:
                 p.lut_mode = self.lut_mode
                 p.ctas_per_sm = self.ctas_per_sm
         save_cached_tuning(
-            self.profile, f"rate_{self.rate:.2f}",
+            self.profile, self._tune_key,
             {"lut_mode": self.lut_mode, "ctas_per_sm": self.ctas_per_sm, "probe_us": round(best_us, 2)},
         )
 
@@ -1248,7 +1302,7 @@ class KumikoRuntime:
             head_dim=int(tc.head_dim),
             vocab_size=int(tc.vocab_size),
             max_batch_direct=64,
-            kv_n_splits=8 if self.profile["num_sms"] >= 60 else 4,
+            kv_n_splits=32 if self.profile["num_sms"] >= 60 else (16 if self.profile["num_sms"] >= 32 else 8),
             lut_mode=int(self.lut_mode),
             ctas_per_sm=int(self.ctas_per_sm),
             sparse_topk_pages=int(self.sparse_kv_topk_pages),
@@ -1267,6 +1321,10 @@ class KumikoRuntime:
         lm_desc = self.lm_head.to_c_desc()
         rc = self.lib.krt_engine_set_final_and_lmhead(self._engine_handle, self.final_norm_w.data_ptr(), ctypes.byref(lm_desc))
         assert rc == 0
+        if hasattr(self.lib, "krt_engine_set_ps_fast_table"):
+            for (_, blk_k, _), tbl_gpu in self.const_pool._fast_ps.items():
+                rc_ps = self.lib.krt_engine_set_ps_fast_table(self._engine_handle, int(blk_k), tbl_gpu.data_ptr())
+                assert rc_ps == 0
 
     def bind_kv_cache(self, kv_cache: PagedKvCache) -> None:
         """Bind a `PagedKvCache` and all layer weight descriptors onto the C++ Layer Engine."""
@@ -1295,12 +1353,12 @@ class KumikoRuntime:
         if hasattr(self.lib, "krt_engine_set_v3_taps"):
             self.lib.krt_engine_set_v3_taps(self._engine_handle, -1, -1)
 
-        # Pin active scratch / first KV layer in Persisting L2 when supported
+        # Pin active scratch / first KV layer in Persisting L2 when supported (capped at 50% L2, Normal missProp)
         if self.profile["max_persisting_l2"] > 0:
             stream = torch.cuda.current_stream(self.dev).cuda_stream
             configure_persisting_l2(
                 stream, kv_cache.k_pools[0].data_ptr(),
-                min(kv_cache.vram_bytes(), self.profile["max_persisting_l2"]), 1.0,
+                min(kv_cache.vram_bytes(), self.profile["max_persisting_l2"] // 2), 1.0,
             )
 
     def bind_halo_desk(self, desk: HaloWorkingDeskKvCache) -> None:
@@ -1406,6 +1464,97 @@ class KumikoRuntime:
         kv_cache.seen_len = start_pos + m
         return out_logits
 
+    def _ensure_spec_buffers(self) -> None:
+        if self._spec_emb_buf is None:
+            self._spec_emb_buf = torch.zeros((8, self.text_cfg.hidden_size), device=self.dev, dtype=torch.bfloat16)
+            self._spec_pos_gpu = torch.zeros((8,), device=self.dev, dtype=torch.int32)
+            self._spec_prefix_gpu = torch.zeros((1,), device=self.dev, dtype=torch.int32)
+            self._spec_mask_gpu = torch.zeros((8,), device=self.dev, dtype=torch.int32)
+            self._spec_toks_gpu = torch.zeros((8,), device=self.dev, dtype=torch.int32)
+
+    @torch.no_grad()
+    def verify_spec_chain_graph(
+        self,
+        cur_tok: int,
+        draft_ids: list[int],
+        cur_pos: int,
+        kv_cache: PagedKvCache,
+        out_logits_m: torch.Tensor,
+        greedy: bool = False,
+    ) -> torch.Tensor | list[int]:
+        """
+        CUDA-Graph-accelerated fused M=2..8 speculative chain verification.
+        Reads/decodes NP4P1 weights ONCE per forward pass and uses Split-KV Tree Attention.
+        When `greedy=True`, returns the `M` GPU-argmax token IDs directly (32B H2D vs 4.8MB logits).
+        """
+        toks = [cur_tok] + list(draft_ids)
+        m = len(toks)
+        if not (2 <= m <= 8 and hasattr(self.lib, "krt_engine_spec_step")):
+            lg = self.verify_spec_chain(cur_tok, draft_ids, cur_pos, kv_cache, out_logits_m)
+            return lg.argmax(dim=-1).tolist() if greedy else lg
+
+        self._ensure_spec_buffers()
+        assert self._spec_emb_buf is not None and self._spec_pos_gpu is not None
+        assert self._spec_prefix_gpu is not None and self._spec_mask_gpu is not None and self._spec_toks_gpu is not None
+
+        self.fetch_embed_async(toks, self._spec_emb_buf[:m])
+        self._spec_prefix_gpu.fill_(int(cur_pos))
+        pos_cpu = torch.arange(cur_pos, cur_pos + m, dtype=torch.int32)
+        self._spec_pos_gpu[:m].copy_(pos_cpu, non_blocking=True)
+        mask_cpu = torch.tensor([(1 << (i + 1)) - 1 for i in range(m)], dtype=torch.int32)
+        self._spec_mask_gpu[:m].copy_(mask_cpu, non_blocking=True)
+
+        gkey = (kv_cache.block_table.data_ptr(), out_logits_m.data_ptr(), m)
+        if self.use_cuda_graph:
+            if gkey not in self._spec_graphs:
+                if len(self._spec_graphs) >= 16:
+                    self._spec_graphs.clear()
+                def _run_spec():
+                    st = torch.cuda.current_stream(self.dev).cuda_stream
+                    self.lib.krt_engine_spec_step(
+                        self._engine_handle,
+                        self._spec_emb_buf.data_ptr(),
+                        m,
+                        kv_cache.block_table.data_ptr(),
+                        self._spec_pos_gpu.data_ptr(),
+                        self._spec_prefix_gpu.data_ptr(),
+                        self._spec_mask_gpu.data_ptr(),
+                        out_logits_m.data_ptr(),
+                        self._spec_toks_gpu.data_ptr(),
+                        st,
+                    )
+                s = torch.cuda.Stream(device=self.dev)
+                s.wait_stream(torch.cuda.current_stream(self.dev))
+                with torch.cuda.stream(s):
+                    _run_spec()
+                torch.cuda.current_stream(self.dev).wait_stream(s)
+                torch.cuda.synchronize(self.dev)
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g):
+                    _run_spec()
+                torch.cuda.synchronize(self.dev)
+                self._spec_graphs[gkey] = g
+            else:
+                self._spec_graphs[gkey].replay()
+        else:
+            st = torch.cuda.current_stream(self.dev).cuda_stream
+            self.lib.krt_engine_spec_step(
+                self._engine_handle,
+                self._spec_emb_buf.data_ptr(),
+                m,
+                kv_cache.block_table.data_ptr(),
+                self._spec_pos_gpu.data_ptr(),
+                self._spec_prefix_gpu.data_ptr(),
+                self._spec_mask_gpu.data_ptr(),
+                out_logits_m.data_ptr(),
+                self._spec_toks_gpu.data_ptr(),
+                st,
+            )
+
+        if greedy:
+            return self._spec_toks_gpu[:m].tolist()
+        return out_logits_m[:m]
+
     @torch.no_grad()
     def verify_spec_chain(
         self,
@@ -1499,8 +1648,8 @@ class KumikoRuntime:
                 break
             draft = drafter.propose(full_ctx, max_draft=min(max_draft, max_seq - cur_pos - 2, max_new_tokens - len(gen))) if drafter is not None else []
             if draft and spec_logits is not None:
-                lg_m = self.verify_spec_chain(next_tok, draft, cur_pos, kv_cache, spec_logits)
-                new_toks, n_acc = verify_draft_chain_greedy(lg_m, draft)
+                preds_m = self.verify_spec_chain_graph(next_tok, draft, cur_pos, kv_cache, spec_logits, greedy=True)
+                new_toks, n_acc = verify_draft_chain_greedy_from_preds(preds_m, draft)
                 spec_steps += 1
                 spec_accepted += n_acc
                 for t in new_toks:
