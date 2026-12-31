@@ -21,6 +21,9 @@ dependencies = [
 [project.urls]
 Homepage = "https://github.com/Altena-Works/kumiko-runtime"
 Repository = "https://github.com/Altena-Works/kumiko-runtime"
+Documentation = "https://github.com/Altena-Works/kumiko-runtime/blob/main/docs/architecture_v3.md"
+Issues = "https://github.com/Altena-Works/kumiko-runtime/issues"
+Changelog = "https://github.com/Altena-Works/kumiko-runtime/blob/main/CHANGELOG.md"
 
 [project.scripts]
 krt-serve = "krt.serve_pclq_openai:main"

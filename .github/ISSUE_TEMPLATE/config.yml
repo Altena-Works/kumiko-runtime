@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability (Private Report)
+    url: https://github.com/Altena-Works/kumiko-runtime/security/advisories/new
+    about: Privately report security vulnerabilities via GitHub Security Advisories.
+  - name: PCLQ v1.0 Preprint (EN / JA)
+    url: https://github.com/Altena-Works/research/tree/main/pclq
+    about: Read the Polar-Coded Lattice Quantization preprint, figures, and Lean 4 proofs.
+  - name: Architecture Documentation
+    url: https://github.com/Altena-Works/kumiko-runtime/blob/main/docs/architecture_v3.md
+    about: Read the Kumiko Runtime v3 architecture specification before filing a request.

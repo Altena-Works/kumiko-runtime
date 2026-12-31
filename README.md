@@ -10,13 +10,20 @@
   <br>
   <sub>Ampere (<code>sm_80</code> / <code>sm_86</code>) &middot; Ada (<code>sm_89</code>) &middot; Hopper (<code>sm_90a</code>) &middot; Blackwell (<code>sm_100a</code> / <code>sm_120</code>) &middot; AVX-512 VNNI Companion</sub>
   <br><br>
+  <a href="https://github.com/Altena-Works/kumiko-runtime/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/Altena-Works/kumiko-runtime/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="LICENSE"><img alt="License: MITNC-1.0" src="https://img.shields.io/badge/License-MITNC--1.0-0E2230.svg"></a>
+  <a href="formal/PclqRtInvariants.lean"><img alt="Lean 4.36.0: 15 Theorems" src="https://img.shields.io/badge/Lean%204.36.0-15%20Theorems-2B8A6E.svg"></a>
+  <a href="https://github.com/Altena-Works/research/tree/main/pclq"><img alt="Preprint: PCLQ v1.0" src="https://img.shields.io/badge/Preprint-PCLQ%20v1.0-3B73B9.svg"></a>
+  <a href="https://huggingface.co/4ltena/Muse-Glimmer-1.5-30B-PCLQ"><img alt="Hugging Face: Muse-Glimmer-1.5-30B-PCLQ" src="https://img.shields.io/badge/Hugging%20Face-30B--PCLQ-E8A900.svg"></a>
+  <br><br>
   <a href="#overall-architecture">Architecture</a> &nbsp;&middot;&nbsp;
   <a href="#execution-regimes">Execution Regimes</a> &nbsp;&middot;&nbsp;
   <a href="#core-theory--algorithms">Core Theory</a> &nbsp;&middot;&nbsp;
   <a href="#formal-verification">Lean 4 Proofs</a> &nbsp;&middot;&nbsp;
   <a href="#quick-start">Quick Start</a> &nbsp;&middot;&nbsp;
   <a href="#repository-layout">Layout</a> &nbsp;&middot;&nbsp;
-  <a href="#brand-assets">Brand Assets</a> &nbsp;&middot;&nbsp;
+  <a href="#paper--citation">Paper</a> &nbsp;&middot;&nbsp;
+  <a href="#contributing--security">Contributing</a> &nbsp;&middot;&nbsp;
   <a href="#license">License</a>
   <br><br>
 </div>
@@ -229,8 +236,16 @@ kumiko-runtime/
 │   ├── bench_krt_v2.py             # End-to-end throughput & parity benchmark
 │   ├── profile_krt_v2_kernels.py   # Per-kernel micro-profiler (latency, GB/s, TOPS)
 │   └── generate_figures.py         # CPU-only vector SVG + 2x PNG diagram generator
+├── .github/
+│   ├── ISSUE_TEMPLATE/             # Structured Bug Report & Feature Request issue forms
+│   └── workflows/ci.yml            # CPU unit/selftest, Rust companion check & repo hygiene CI
+├── CHANGELOG.md                    # Release history (Keep a Changelog)
+├── CITATION.cff                    # Machine-readable citation metadata
+├── CODE_OF_CONDUCT.md              # Contributor Covenant v2.1
+├── CONTRIBUTING.md                 # Issue-only contribution policy (external PRs disabled)
 ├── LICENSE                         # MIT + NO CLAUDE License (MITNC-1.0)
 ├── NOTICE                          # Third-party model, SDK & ecosystem notices
+├── SECURITY.md                     # Private vulnerability reporting & threat model
 └── pyproject.toml                  # Python package metadata (LicenseRef-MITNC-1.0)
 ```
 
@@ -285,6 +300,22 @@ Official Kumiko Runtime vector logos are bundled under [`docs/assets/logo/`](doc
 
 ---
 
+## Paper & Citation
+
+- **PCLQ v1.0 Preprint (EN / JA + Lean 4 proofs & evaluation artifacts):** [Altena-Works/research — `pclq/`](https://github.com/Altena-Works/research/tree/main/pclq)
+- **Quantized 30B Reference Checkpoint (4.00 bpw, $L=16$):** [4ltena/Muse-Glimmer-1.5-30B-PCLQ](https://huggingface.co/4ltena/Muse-Glimmer-1.5-30B-PCLQ)
+- **Citation Metadata:** See [`CITATION.cff`](CITATION.cff) or use GitHub's **Cite this repository** button.
+
+---
+
+## Contributing & Security
+
+- **Pull Requests:** External pull requests are disabled on this repository (`collaborators_only`). Bug reports, hardware parity evidence, and feature proposals are welcome via [GitHub Issues](https://github.com/Altena-Works/kumiko-runtime/issues). See [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md).
+- **Security:** Please report vulnerabilities privately through [GitHub Private Vulnerability Reporting](https://github.com/Altena-Works/kumiko-runtime/security/advisories/new). See [`SECURITY.md`](SECURITY.md).
+- **Release History:** See [`CHANGELOG.md`](CHANGELOG.md).
+
+---
+
 ## License
 
 **MIT + NO CLAUDE License (`MITNC-1.0`)** — `SPDX-License-Identifier: LicenseRef-MITNC-1.0` (source-available, not OSI Open Source).
@@ -305,9 +336,11 @@ Official Kumiko Runtime vector logos are bundled under [`docs/assets/logo/`](doc
   <sub>
     <a href="docs/architecture_v3.md">Architecture v3</a> &nbsp;&middot;&nbsp;
     <a href="docs/architecture_memory_rt_and_noesis.md">Memory / RT / Noesis Design</a> &nbsp;&middot;&nbsp;
-    <a href="docs/architecture_v2.md">Architecture v2</a> &nbsp;&middot;&nbsp;
-    <a href="docs/architecture_v1.md">Architecture v1</a> &nbsp;&middot;&nbsp;
-    <a href="formal/PclqRtInvariants.lean">Lean 4 Formal Proofs (15)</a> &nbsp;&middot;&nbsp;
+    <a href="https://github.com/Altena-Works/research/tree/main/pclq">PCLQ Preprint</a> &nbsp;&middot;&nbsp;
+    <a href="formal/PclqRtInvariants.lean">Lean 4 Proofs (15)</a> &nbsp;&middot;&nbsp;
+    <a href="CONTRIBUTING.md">Contributing</a> &nbsp;&middot;&nbsp;
+    <a href="SECURITY.md">Security</a> &nbsp;&middot;&nbsp;
+    <a href="CHANGELOG.md">Changelog</a> &nbsp;&middot;&nbsp;
     <a href="LICENSE">License (MITNC-1.0)</a>
   </sub>
 </div>

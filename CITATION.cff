@@ -1,0 +1,28 @@
+cff-version: 1.2.0
+title: "Kumiko Runtime (krt)"
+message: "If you use Kumiko Runtime or Polar-Coded Lattice Quantization (PCLQ) in your research or software, please cite this repository and the PCLQ preprint."
+type: software
+version: "3.0.0"
+date-released: "2026-12-31"
+repository-code: "https://github.com/Altena-Works/kumiko-runtime"
+url: "https://github.com/Altena-Works/kumiko-runtime"
+license-url: "https://github.com/Altena-Works/kumiko-runtime/blob/main/LICENSE"
+authors:
+  - name: "Altena Works"
+    website: "https://github.com/Altena-Works"
+keywords:
+  - polar-coded-lattice-quantization
+  - pclq
+  - llm-inference
+  - cuda
+  - quantization
+  - kv-cache
+  - noesis-halo
+  - lean4
+references:
+  - type: article
+    title: "Polar-Coded Lattice Quantization (PCLQ): Approaching the Shannon Rate-Distortion Limit for Large Language Models via Polar Coset Codes"
+    authors:
+      - name: "Altena Works"
+    year: 2026
+    url: "https://github.com/Altena-Works/research/tree/main/pclq"

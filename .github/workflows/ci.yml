@@ -1,0 +1,125 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python-cpu:
+    name: Python CPU Verification
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install CPU dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install --index-url https://download.pytorch.org/whl/cpu torch
+          pip install numpy safetensors transformers
+          pip install --no-deps -e .
+
+      - name: Compile-check Python sources
+        run: python -m compileall -q krt tests scripts
+
+      - name: Run v2 & v3 CPU test suites and server selftest
+        env:
+          CUDA_VISIBLE_DEVICES: "-1"
+        run: |
+          python tests/test_krt_v2_cpu.py
+          python tests/test_krt_v3_cpu.py
+          python -m krt.serve_pclq_openai --selftest
+
+  rust-check:
+    name: Rust Companion Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check AVX-512 VNNI companion crate
+        run: cargo check --manifest-path rust/Cargo.toml
+
+  repo-hygiene:
+    name: Repository Hygiene & Lean Audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify OSS files, TOML metadata, and axiom-clean Lean source
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          import re
+          import tomllib
+
+          required = [
+              "LICENSE",
+              "NOTICE",
+              "README.md",
+              "CONTRIBUTING.md",
+              "SECURITY.md",
+              "CODE_OF_CONDUCT.md",
+              "CHANGELOG.md",
+              "CITATION.cff",
+              ".editorconfig",
+              ".gitattributes",
+              ".github/ISSUE_TEMPLATE/bug_report.yml",
+              ".github/ISSUE_TEMPLATE/feature_request.yml",
+              ".github/ISSUE_TEMPLATE/config.yml",
+              "pyproject.toml",
+              "rust/Cargo.toml",
+              "formal/PclqRtInvariants.lean",
+          ]
+          missing = [p for p in required if not pathlib.Path(p).is_file()]
+          assert not missing, f"Missing required OSS files: {missing}"
+
+          for toml_path in ("pyproject.toml", "rust/Cargo.toml"):
+              with open(toml_path, "rb") as f:
+                  tomllib.load(f)
+
+          lean_src = pathlib.Path("formal/PclqRtInvariants.lean").read_text(encoding="utf-8")
+          # Strip nested Lean block comments /- ... -/ and line comments -- ...
+          out = []
+          i, n, depth = 0, len(lean_src), 0
+          while i < n:
+              if lean_src[i:i+2] == "/-":
+                  depth += 1
+                  i += 2
+              elif depth > 0 and lean_src[i:i+2] == "-/":
+                  depth -= 1
+                  i += 2
+              elif depth == 0 and lean_src[i:i+2] == "--":
+                  while i < n and lean_src[i] != "\n":
+                      i += 1
+              else:
+                  if depth == 0:
+                      out.append(lean_src[i])
+                  elif lean_src[i] == "\n":
+                      out.append("\n")
+                  i += 1
+          stripped = "".join(out)
+          banned = re.compile(r"\b(sorry|admit|native_decide|implemented_by|extern)\b|^\s*axiom\b")
+          hits = []
+          for idx, line in enumerate(stripped.splitlines(), 1):
+              if banned.search(line):
+                  hits.append((idx, line.strip()))
+          assert not hits, f"Banned Lean proof constructs found: {hits}"
+          print("Repository hygiene and Lean source audit passed.")
+          PY

@@ -1,0 +1,50 @@
+name: Bug Report
+description: Report a runtime crash, build failure, or numerical parity mismatch
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting an issue. Please note that **external pull requests are disabled** on this repository; maintainer fixes are tracked through issues.
+        For security vulnerabilities, do not open a public issue — use [Private Vulnerability Reporting](https://github.com/Altena-Works/kumiko-runtime/security/advisories/new).
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: Description
+      description: Concise summary of the problem and expected vs. observed behavior.
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Exact hardware and toolchain versions.
+      placeholder: |
+        - Commit SHA:
+        - OS: (e.g., Ubuntu 24.04 / Windows 11)
+        - GPU & Driver: (e.g., RTX 5070 Ti, Driver 572.xx)
+        - CUDA Toolkit: (e.g., 12.8)
+        - Python / PyTorch: (e.g., Python 3.11, PyTorch 2.6)
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction Steps & Command
+      description: Exact CLI command, flags, and minimal steps to reproduce.
+      render: shell
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / Parity Output
+      description: Relevant stack trace, build output, or CPU/GPU test output.
+      render: text
+    validations:
+      required: false

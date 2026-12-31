@@ -1,0 +1,33 @@
+name: Feature Request
+description: Propose a new runtime capability, GPU target, or model topology
+labels:
+  - enhancement
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please describe the use case clearly. External pull requests are disabled on this repository; accepted proposals are scoped and implemented by maintainers.
+
+  - type: textarea
+    id: motivation
+    attributes:
+      label: Problem Statement / Motivation
+      description: What workload, model topology, or hardware limitation motivates this request?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Behavior
+      description: Describe the desired API, CLI flag, kernel capability, or documentation improvement.
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional Context
+      description: Target GPU architecture, model family, or relevant paper/reference links.
+    validations:
+      required: false

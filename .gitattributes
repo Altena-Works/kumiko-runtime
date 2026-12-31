@@ -1,0 +1,16 @@
+* text=auto eol=lf
+
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+*.png binary
+*.pdf binary
+*.dll binary
+*.so binary
+*.dylib binary
+*.lib binary
+*.o binary
+*.obj binary
+*.bin binary
+*.pt binary
+*.safetensors binary
