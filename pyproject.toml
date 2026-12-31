@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kumiko-runtime"
+version = "1.0.0"
+description = "Kumiko Runtime (krt) v1: Single-GPU Blackwell sm_120 on-the-fly inference runtime for Polar-Coded Lattice Quantization (N=16,384)"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "torch>=2.5",
+    "transformers>=4.48",
+    "safetensors>=0.4",
+]
+
+[project.scripts]
+krt-serve = "krt.serve_pclq_openai:main"
+
+[tool.setuptools.packages.find]
+include = ["krt*"]

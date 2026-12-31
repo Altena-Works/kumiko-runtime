@@ -1,0 +1,42 @@
+# Compiled native libraries & build outputs
+*.dll
+*.so
+*.dylib
+*.lib
+*.exp
+*.obj
+*.o
+*.pdb
+*.exe
+build/
+dist/
+*.egg-info/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# Rust
+rust/target/
+rust/Cargo.lock
+
+# Lean 4
+formal/.lake/
+formal/*.olean
+
+# Model checkpoints, caches & binary lookup tables
+*.pt
+*.pth
+*.safetensors
+*.pclq_rt
+*.bin
+rt_cache/
+rt_cache_overlay/
+
+# Local logs & benchmark outputs
+*.log
+results/
+.DS_Store
+Thumbs.db
