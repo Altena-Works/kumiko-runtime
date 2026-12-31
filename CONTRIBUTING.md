@@ -6,7 +6,7 @@ Thank you for your interest in **Kumiko Runtime (`krt`)**.
 
 **External pull requests are disabled on this repository** (`pull_request_creation_policy: collaborators_only`).
 
-To maintain strict mathematical provenance, Lean 4 formal-proof invariants, and license integrity under the [MIT + NO CLAUDE License (`MITNC-1.0`)](LICENSE), code changes are developed and verified internally by the maintainers.
+To maintain strict mathematical provenance, Lean 4 formal-proof invariants, and consistent quality standards under the [MIT License](LICENSE), code changes are developed and verified internally by the maintainers.
 
 ## How You Can Contribute
 
@@ -29,4 +29,4 @@ python -m krt.serve_pclq_openai --selftest
 
 ## Code of Conduct & License
 
-All interactions in this repository are governed by the [Code of Conduct](CODE_OF_CONDUCT.md). This project is distributed under the [MIT + NO CLAUDE License (`MITNC-1.0`)](LICENSE); see [NOTICE](NOTICE) for third-party model and SDK notices.
+All interactions in this repository are governed by the [Code of Conduct](CODE_OF_CONDUCT.md). This project is fully open-source under the [MIT License](LICENSE); see [NOTICE](NOTICE) for third-party model and SDK notices.

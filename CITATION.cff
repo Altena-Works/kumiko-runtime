@@ -6,6 +6,7 @@ version: "4.0.0"
 date-released: "2027-01-01"
 repository-code: "https://github.com/Altena-Works/kumiko-runtime"
 url: "https://github.com/Altena-Works/kumiko-runtime"
+license: MIT
 license-url: "https://github.com/Altena-Works/kumiko-runtime/blob/main/LICENSE"
 authors:
   - name: "Altena Works"

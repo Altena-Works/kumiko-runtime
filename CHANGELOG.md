@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### License — Full Open-Source Release (Standard MIT License)
+- **Relicensed v4 to the Standard MIT License (`SPDX-License-Identifier: MIT`)**: Removed the `MITNC-1.0` (`MIT + NO CLAUDE`) restriction completely on `v4.0.0` and returned `kumiko-runtime` (CUDA/C++17/Rust/Python source code, Lean 4 formal proofs, lookup tables, figures, and documentation) to the standard OSI-approved **MIT License**.
+
 ## [4.0.0] - 2027-01-01
 
 ### Added

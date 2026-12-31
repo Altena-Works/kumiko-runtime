@@ -2,7 +2,7 @@
 name = "krt-cpu-companion"
 version = "1.0.0"
 edition = "2021"
-license = "LicenseRef-MITNC-1.0"
+license = "MIT"
 description = "Kumiko Runtime (krt) v1 Companion AVX-512 VNNI CPU GEMV benchmark for PCLQ-RT v1"
 repository = "https://github.com/Altena-Works/kumiko-runtime"
 

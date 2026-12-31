@@ -11,7 +11,7 @@
   <sub>Ampere (<code>sm_80</code> / <code>sm_86</code>) &middot; Ada (<code>sm_89</code>) &middot; Hopper (<code>sm_90a</code>) &middot; Blackwell (<code>sm_100a</code> / <code>sm_120</code>) &middot; AVX-512 VNNI Companion</sub>
   <br><br>
   <a href="https://github.com/Altena-Works/kumiko-runtime/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/Altena-Works/kumiko-runtime/actions/workflows/ci.yml/badge.svg"></a>
-  <a href="LICENSE"><img alt="License: MITNC-1.0" src="https://img.shields.io/badge/License-MITNC--1.0-0E2230.svg"></a>
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-2B8A6E.svg"></a>
   <a href="formal/PclqRtInvariants.lean"><img alt="Lean 4.36.0: 18 Theorems" src="https://img.shields.io/badge/Lean%204.36.0-18%20Theorems-2B8A6E.svg"></a>
   <a href="https://github.com/Altena-Works/research/tree/main/pclq"><img alt="Preprint: PCLQ v1.0" src="https://img.shields.io/badge/Preprint-PCLQ%20v1.0-3B73B9.svg"></a>
   <a href="https://huggingface.co/4ltena/Muse-Glimmer-1.5-30B-PCLQ"><img alt="Hugging Face: Muse-Glimmer-1.5-30B-PCLQ" src="https://img.shields.io/badge/Hugging%20Face-30B--PCLQ-E8A900.svg"></a>
@@ -280,10 +280,10 @@ kumiko-runtime/
 ├── CITATION.cff                    # Machine-readable citation metadata
 ├── CODE_OF_CONDUCT.md              # Contributor Covenant v2.1
 ├── CONTRIBUTING.md                 # Issue-only contribution policy (external PRs disabled)
-├── LICENSE                         # MIT + NO CLAUDE License (MITNC-1.0)
+├── LICENSE                         # MIT License (SPDX-License-Identifier: MIT)
 ├── NOTICE                          # Third-party model, SDK & ecosystem notices
 ├── SECURITY.md                     # Private vulnerability reporting & threat model
-└── pyproject.toml                  # Python package metadata (LicenseRef-MITNC-1.0)
+└── pyproject.toml                  # Python package metadata (MIT)
 ```
 
 ---
@@ -355,10 +355,10 @@ Official Kumiko Runtime vector logos are bundled under [`docs/assets/logo/`](doc
 
 ## License
 
-**MIT + NO CLAUDE License (`MITNC-1.0`)** — `SPDX-License-Identifier: LicenseRef-MITNC-1.0` (source-available, not OSI Open Source).
+**MIT License (`MIT`)** — `SPDX-License-Identifier: MIT` (fully open-source, OSI-approved).
 
-- Copyright (c) 2026 Altena Works. Full verbatim terms in [`LICENSE`](LICENSE); third-party model, SDK, and ecosystem notices in [`NOTICE`](NOTICE).
-- Commercial use, modification, redistribution, and sublicensing are permitted free of charge for all non-Excluded parties; all rights (including text-and-data-mining rights under EU Directive 2019/790 Art. 4(3) and equivalent laws worldwide) are reserved against Excluded Parties as defined in Section 2 of [`LICENSE`](LICENSE).
+- Copyright (c) 2026-2027 Altena Works. Full verbatim terms in [`LICENSE`](LICENSE); third-party model, SDK, and ecosystem notices in [`NOTICE`](NOTICE).
+- Commercial use, modification, redistribution, and sublicensing are permitted without restriction under the standard MIT License.
 - Quantized checkpoints derived from third-party pretrained models preserve all upstream backbone licenses intact.
 
 ---
@@ -379,6 +379,6 @@ Official Kumiko Runtime vector logos are bundled under [`docs/assets/logo/`](doc
     <a href="CONTRIBUTING.md">Contributing</a> &nbsp;&middot;&nbsp;
     <a href="SECURITY.md">Security</a> &nbsp;&middot;&nbsp;
     <a href="CHANGELOG.md">Changelog</a> &nbsp;&middot;&nbsp;
-    <a href="LICENSE">License (MITNC-1.0)</a>
+    <a href="LICENSE">License (MIT)</a>
   </sub>
 </div>

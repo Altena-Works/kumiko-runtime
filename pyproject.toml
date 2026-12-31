@@ -7,7 +7,7 @@ name = "kumiko-runtime"
 version = "4.0.0"
 description = "Kumiko Runtime (krt) v4: High-throughput cross-GPU PCLQ inference runtime with zero-loss MODE_D_NP4P1, CUDA-Graph speculative verification, 4-stage XOR-swizzled IGEMM, bundled lookup tables, and optional Noesis-Halo v2/v3 O(1) memory"
 readme = "README.md"
-license = "LicenseRef-MITNC-1.0"
+license = "MIT"
 license-files = ["LICENSE", "NOTICE"]
 authors = [{ name = "Altena Works" }]
 requires-python = ">=3.10"
