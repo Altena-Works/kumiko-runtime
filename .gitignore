@@ -38,5 +38,6 @@ rt_cache_overlay/
 # Local logs & benchmark outputs
 *.log
 results/
+research_ledger.jsonl
 .DS_Store
 Thumbs.db

@@ -258,6 +258,115 @@ theorem dual_ended_word_slice_disjoint (w_start w_end nf nb i j : Nat)
     i < j ∧ i < w_end ∧ w_start ≤ j := by
   omega
 
+-- =============================================================================
+-- 6. v2 Persistent Stream-K Exact Partition & Tile Owner Invariants
+-- =============================================================================
+
+/-- Theorem 6: Persistent Stream-K contiguous tile partitioning across `G` CTAs
+    covering `W` work tiles (`0 < G ≤ W`) starts at `0`, ends at `W`, has zero
+    gaps or overlaps (`wBegin (c+1) = wEnd c`), and assigns ≥ 1 tile to every CTA. -/
+theorem streamk_partition_exact_cover (W G : Nat) (hG : 0 < G) (hGW : G ≤ W) :
+    let wBegin := fun c => (c * W) / G
+    let wEnd   := fun c => ((c + 1) * W) / G
+    wBegin 0 = 0 ∧
+    wEnd (G - 1) = W ∧
+    (∀ c, wBegin (c + 1) = wEnd c) ∧
+    (∀ c, c < G → wBegin c < wEnd c) := by
+  dsimp only
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · simp
+  · have hG1 : G - 1 + 1 = G := by omega
+    rw [hG1, Nat.mul_div_right W hG]
+  · intro c
+    rfl
+  · intro c _
+    have h1 : (c + 1) * W = c * W + W := by
+      rw [Nat.add_mul, Nat.one_mul]
+    rw [h1]
+    have h2 : c * W + G ≤ c * W + W := Nat.add_le_add_left hGW (c * W)
+    have h3 : (c * W + G) / G ≤ (c * W + W) / G := Nat.div_le_div_right h2
+    rw [Nat.add_div_right (c * W) hG] at h3
+    omega
+
+/-- Theorem 7: Closed-form Stream-K tile owner `c = ((t + 1) * G - 1) / W`
+    satisfies `c < G` and `wBegin c ≤ t < wEnd c` for every tile `t < W` (`0 < G`). -/
+theorem streamk_tile_owner_exact (W G t : Nat) (hG : 0 < G) (ht : t < W) :
+    let c := ((t + 1) * G - 1) / W
+    c < G ∧ (c * W) / G ≤ t ∧ t < ((c + 1) * W) / G := by
+  dsimp only
+  have hW : 0 < W := by omega
+  have hpos : 0 < (t + 1) * G := Nat.mul_pos (by omega) hG
+  have h_div_lo : (((t + 1) * G - 1) / W) * W ≤ (t + 1) * G - 1 :=
+    Nat.div_mul_le_self ((t + 1) * G - 1) W
+  have h_div_hi : (t + 1) * G - 1 < (((t + 1) * G - 1) / W + 1) * W := by
+    have hdm := Nat.div_add_mod ((t + 1) * G - 1) W
+    have hmod := Nat.mod_lt ((t + 1) * G - 1) hW
+    have hmul : (((t + 1) * G - 1) / W + 1) * W = W * (((t + 1) * G - 1) / W) + W := by
+      rw [Nat.add_mul, Nat.one_mul, Nat.mul_comm]
+    omega
+  refine ⟨?_, ?_, ?_⟩
+  · have h_lt_WG : (t + 1) * G - 1 < W * G := by
+      have h1 : (t + 1) * G ≤ W * G := Nat.mul_le_mul_right G (by omega)
+      omega
+    exact Nat.div_lt_of_lt_mul h_lt_WG
+  · have h_le : (((t + 1) * G - 1) / W) * W < G * (t + 1) := by
+      rw [Nat.mul_comm G (t + 1)]
+      omega
+    have h_lt : ((((t + 1) * G - 1) / W) * W) / G < t + 1 := Nat.div_lt_of_lt_mul h_le
+    omega
+  · have h_ge : (t + 1) * G ≤ (((t + 1) * G - 1) / W + 1) * W := by omega
+    have h_le : t + 1 ≤ ((((t + 1) * G - 1) / W + 1) * W) / G := (Nat.le_div_iff_mul_le hG).mpr h_ge
+    omega
+
+-- =============================================================================
+-- 7. v2 Barrett FastDiv, Paged KV Sliding Window, and Q4_0 Zero-Borrow Identity
+-- =============================================================================
+
+/-- Theorem 8: General Barrett Reciprocal Exactness (`(u * magic) / 2^E = u / d`). -/
+theorem barrett_fastdiv_exact (u d magic E : Nat)
+    (h_lo : 2 ^ E ≤ magic * d)
+    (h_err : (u / d) * (magic * d - 2 ^ E) + (u % d) * magic < 2 ^ E) :
+    (u * magic) / 2 ^ E = u / d := by
+  have h2E : 0 < 2 ^ E := Nat.pow_pos (by decide : 0 < 2)
+  have hu : u = (u / d) * d + (u % d) := by
+    have := Nat.div_add_mod u d
+    rw [Nat.mul_comm] at this
+    omega
+  have h_expand : u * magic = 2 ^ E * (u / d) + ((u / d) * (magic * d - 2 ^ E) + (u % d) * magic) := by
+    have h1 : u * magic = (u / d) * (magic * d) + (u % d) * magic := by
+      conv => lhs; rw [hu]
+      rw [Nat.add_mul, Nat.mul_assoc, Nat.mul_comm d magic]
+    have h2 : (u / d) * (magic * d) = 2 ^ E * (u / d) + (u / d) * (magic * d - 2 ^ E) := by
+      rw [Nat.mul_comm (2 ^ E) (u / d), ← Nat.mul_add, Nat.add_sub_cancel' h_lo]
+    omega
+  rw [h_expand, Nat.mul_add_div h2E, Nat.div_eq_of_lt h_err, Nat.add_zero]
+
+/-- Theorem 9: Paged KV Sliding-Window bounds (`t_start` and page index ordering). -/
+theorem paged_kv_swa_window_bounds (cur_len W : Nat) (hL : 0 < cur_len) (hW : 0 < W) :
+    let t_start := if cur_len > W then cur_len - W else 0
+    t_start < cur_len ∧
+    cur_len - t_start ≤ W ∧
+    t_start / 16 ≤ (cur_len - 1) / 16 := by
+  dsimp only
+  split
+  · refine ⟨by omega, by omega, Nat.div_le_div_right (by omega)⟩
+  · refine ⟨by omega, by omega, Nat.div_le_div_right (by omega)⟩
+
+/-- Theorem 10: Q4_0 Zero-Borrow Offset-Nibble Dot Product Identity (`(q+8)*x - 8*x = q*x`)
+    and strict unsigned 4-bit range `[1..15]` for every signed 4-bit weight `q in [-7, 7]`. -/
+theorem q4_offset_dot_identity (qi : Fin 15) (x : Int) :
+    let q : Int := (qi.val : Int) - 7
+    let u : Int := q + 8
+    (1 ≤ u ∧ u ≤ 15) ∧ (u * x - 8 * x = q * x) := by
+  dsimp only
+  constructor
+  · omega
+  · have hsub : ((qi.val : Int) - 7 + 8) * x - 8 * x = (((qi.val : Int) - 7 + 8) - 8) * x := by
+      rw [Int.sub_mul]
+    rw [hsub]
+    congr 1
+    omega
+
 end PclqRtV1
 
 -- Explicit Axiom Audit (must contain ONLY standard Lean kernel axioms)
@@ -266,3 +375,8 @@ end PclqRtV1
 #print axioms PclqRtV1.swar_spread_neg4_exact
 #print axioms PclqRtV1.swar_odd_byte_add2ps_neg_no_carry
 #print axioms PclqRtV1.dual_ended_word_slice_disjoint
+#print axioms PclqRtV1.streamk_partition_exact_cover
+#print axioms PclqRtV1.streamk_tile_owner_exact
+#print axioms PclqRtV1.barrett_fastdiv_exact
+#print axioms PclqRtV1.paged_kv_swa_window_bounds
+#print axioms PclqRtV1.q4_offset_dot_identity

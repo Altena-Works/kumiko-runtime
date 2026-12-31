@@ -1,105 +1,139 @@
 """
-Kumiko Runtime (krt) v1 — Dedicated Single-GPU Blackwell sm_120 Inference Runtime
+Kumiko Runtime (krt) v2 — Cross-GPU Hardware-Adaptive Speed-of-Light PCLQ Runtime
 =================================================================================
-Pure PCLQ (N=16,384, G_4 x G_4096, 0-ANS / 0-Mul).
-Supports all PCLQ bitrates (1.50b, 2.00b, 3.00b, 4.00b, 8.00b) on a single GPU:
-  - M = 1      : 2-Warp cp.async double-buffered DP4A GEMV + Multi-Proj Fusion + Deterministic Split-K
-  - M = 2..16  : 1-Warp cp.async double-buffered 5th-Gen Tensor Core mma.m16n8k32.s8
-  - M > 16     : High-throughput PCLQ-RT -> INT8 unpack + Tile-Scaled TC mma.m16n8k32 IGEMM
-                 (and exact BF16 unpack + cuBLAS for b_raw > 0 e.g. 8.00b)
-  - Layer Fusion: Fused RMSNorm + 2-Pass Q_L + per-blk_k INT8 prep, SiLU*Up, Sigmoid*Attn
-  - Full-layer CUDA Graph capture & StaticMuseCache for single-GPU 16 GB residency
-  - Transparent on-disk `<model_dir>/rt_cache/L{li:02d}.pclq_rt` cache (transcodes once)
+Portable across NVIDIA Ampere (sm_80/86), Ada (sm_89), Hopper (sm_90a), and
+Blackwell (sm_100a/120). Pure PCLQ (N = 16,384, G_4 x G_4096, 0-ANS / 0-Mul).
+
+v2 Architecture:
+  - Cross-GPU Hardware Abstraction (`KrtDeviceProfile`) + Persisting L2 + `cp.async.cg` + `L2::evict_first`
+  - R1 (`M = 1`):     Persistent Stream-K single-kernel deterministic decode (0% wave quant, 0 float atomicAdd,
+                      4 LUT backends incl. Reg-L0 + SMEM/TMU Dual-Port + Multi-Symbol 2-Pair LUT)
+  - R2 (`M = 2..16`): Speculative Tree / Small-Batch on-the-fly TC `mma.m16n8k32.s8`
+  - R3 (`M = 17..64`):Fused Medium-Batch on-the-fly TC MMA (ZERO global DRAM unpack!)
+  - R4 (`M > 64`):    Unpack + 128x128 3-stage `cp.async.cg` + L2 Z-Swizzle Tile-Scaled TC IGEMM
+  - Option 1 Full O(T) Paged KV Cache (`fp8` / `int8` / `q4` / `bf16`) + GQA Split-KV Flash Decode
+    + optional Long-Context Sparse KV Page Pruner (zero dense attention mask!)
+  - Pure C++/CUDA Layer Engine (`krt_engine_*`, zero PyTorch ops in decode/verify/prefill!)
+  - Q4_0 Group-64 or INT8 LM-Head + GPU Argmax + Built-in Zero-VRAM N-gram Speculative Decoding
 """
 from __future__ import annotations
 
 import ctypes
 import gc
+import math
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from transformers import AutoTokenizer
-from transformers.masking_utils import create_causal_mask, create_sliding_window_causal_mask
 from transformers.models.muse_glimmer.configuration_muse_glimmer import MuseGlimmerConfig
-from transformers.models.muse_glimmer.modeling_muse_glimmer import (
-    ALL_ATTENTION_FUNCTIONS,
-    MuseGlimmerRMSNorm,
-    MuseGlimmerTextDecoderLayer,
-    MuseGlimmerTextRotaryEmbedding,
-    apply_rotary_pos_emb,
-    eager_attention_forward,
-)
 
 try:
+    from .krt_device import (
+        CanonSlowDevC,
+        KrtEngineConfigC,
+        KrtLayerDescC,
+        KrtLmHeadDescC,
+        KrtProjDescC,
+        LUT_ID_TO_NAME,
+        LUT_NAME_TO_ID,
+        LUT_SMEM_TEX_DUAL,
+        configure_persisting_l2,
+        load_cached_tuning,
+        load_krt_cuda_lib,
+        probe_device_profile,
+        save_cached_tuning,
+    )
+    from .krt_kv_cache import PagedKvCache
+    from .krt_speculative import (
+        NgramPromptDrafter,
+        SpecDrafter,
+        build_chain_tree_mask,
+        verify_draft_chain_greedy,
+        verify_draft_chain_sampled,
+    )
     from .pclq_math import make_s2_signs
     from .pclq_muse_io import MUSE_PROJ_SPECS, ShardWeightLoader
-    from .pclq_rt_format import _resolve_native_lib, transcode_proj_to_pclq_rt
+    from .pclq_rt_format import (
+        MODE_A_G2,
+        build_multisym_g2_lut,
+        build_reg_lut32_from_fast_w,
+        transcode_proj_to_pclq_rt,
+    )
 except ImportError:
+    from krt_device import (
+        CanonSlowDevC,
+        KrtEngineConfigC,
+        KrtLayerDescC,
+        KrtLmHeadDescC,
+        KrtProjDescC,
+        LUT_ID_TO_NAME,
+        LUT_NAME_TO_ID,
+        LUT_SMEM_TEX_DUAL,
+        configure_persisting_l2,
+        load_cached_tuning,
+        load_krt_cuda_lib,
+        probe_device_profile,
+        save_cached_tuning,
+    )
+    from krt_kv_cache import PagedKvCache
+    from krt_speculative import (
+        NgramPromptDrafter,
+        SpecDrafter,
+        build_chain_tree_mask,
+        verify_draft_chain_greedy,
+        verify_draft_chain_sampled,
+    )
     from pclq_math import make_s2_signs
     from pclq_muse_io import MUSE_PROJ_SPECS, ShardWeightLoader
-    from pclq_rt_format import _resolve_native_lib, transcode_proj_to_pclq_rt
-
-_LIB_SM120: ctypes.CDLL | None = None
+    from pclq_rt_format import (
+        MODE_A_G2,
+        build_multisym_g2_lut,
+        build_reg_lut32_from_fast_w,
+        transcode_proj_to_pclq_rt,
+    )
 
 
 def load_pclq_sm120_dll() -> ctypes.CDLL:
-    global _LIB_SM120
-    if _LIB_SM120 is not None:
-        return _LIB_SM120
-    lib_p = _resolve_native_lib("pclq_sm120", "PCLQ_SM120_LIB")
-    lib = ctypes.CDLL(str(lib_p))
-    vp, ci, cf = ctypes.c_void_p, ctypes.c_int, ctypes.c_float
+    """Backward-compatible loader alias returning the v2 `krt_cuda` native library."""
+    return load_krt_cuda_lib()
 
-    lib.launch_pclq_prep_i8_blk_bf16.argtypes = [vp, vp, vp, vp, vp, ci, ci, ci, vp]
-    lib.launch_pclq_silu_mul_prep_i8_blk_bf16.argtypes = [vp, vp, vp, vp, vp, vp, ci, ci, ci, vp]
-    lib.launch_pclq_sigmoid_mul_prep_i8_blk_bf16.argtypes = [vp, vp, vp, vp, vp, vp, ci, ci, ci, vp]
-    lib.launch_pclq_prep_multi_i8_blk_bf16.argtypes = [
-        vp, vp, cf,
-        vp, vp, vp, vp,
-        vp, vp, vp, vp,
-        vp, vp, ci, ci, ci, ci, vp,
-    ]
-    lib.launch_pclq_gemv_m1.argtypes = (
-        [vp] * 9
-        + [vp, vp, vp, ci, vp] * 2
-        + [vp] * 5
-        + [ci] * 10
-        + [vp]
-    )
-    lib.launch_pclq_multi_m1.argtypes = (
-        [ci]
-        + [vp] * 22
-        + [vp] * 3
-        + [ci] * 9
-        + [vp]
-    )
-    lib.launch_pclq_mma_m16.argtypes = (
-        [vp] * 9
-        + [vp, vp, vp, ci, vp] * 2
-        + [vp] * 5
-        + [ci] * 10
-        + [vp]
-    )
-    lib.launch_pclq_unpack_nk.argtypes = (
-        [vp] * 9
-        + [vp, vp, vp, ci, vp] * 2
-        + [vp, vp]
-        + [ci] * 9
-        + [vp]
-    )
-    lib.launch_pclq_igemm_tilescaled_bf16.argtypes = [vp, vp, vp, vp, vp, vp, ci, ci, ci, ci, vp]
-    lib.launch_pclq_int8_lmhead_softcap.argtypes = [vp, vp, vp, vp, vp, vp, cf, cf, ci, ci, ci, vp]
-    lib.launch_pclq_outlier_fixup.argtypes = [vp, vp, vp, vp, vp, vp, vp, ci, ci, ci, ci, ci, vp]
-    _LIB_SM120 = lib
-    return lib
+
+def quantize_lm_head_q4(w_bf16_cpu: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """
+    Pack `[V, K]` BF16 LM-Head weights into Q4_0 group-64 zero-borrow format:
+      - `w_q4_pack [V, K // 8]` int32 (containing uint32 nibbles `(q + 8) in [1..15]`)
+      - `w_grp_sc  [V, K // 64]` float16 (`amax / 7.0`)
+    Cuts LM-head VRAM & read bandwidth by ~2x vs INT8 (`0.68 GiB` vs `1.25 GiB` for 202K x 6656).
+    """
+    v, k = w_bf16_cpu.shape
+    assert k % 64 == 0, f"Q4 LM-head requires K % 64 == 0, got K={k}"
+    n_grp = k // 64
+    w_q4_out = torch.empty((v, k // 8), dtype=torch.int32)
+    w_sc_out = torch.empty((v, n_grp), dtype=torch.float16)
+
+    # Chunk along V to bound peak host RAM during load
+    chunk = 8192
+    for v0 in range(0, v, chunk):
+        v1 = min(v0 + chunk, v)
+        wf = w_bf16_cpu[v0:v1].float().view(v1 - v0, n_grp, 64)
+        amax = wf.abs().amax(dim=-1).clamp(min=1e-8)
+        sc = amax / 7.0
+        q = (wf / sc.unsqueeze(-1)).round().clamp(-7, 7).to(torch.int16) + 8  # [c, n_grp, 64] in [1..15]
+        u = q.to(torch.uint8).view(v1 - v0, k // 8, 2, 4)
+        pk_b = (u[:, :, 0, :] | (u[:, :, 1, :] << 4)).contiguous()
+        w_q4_out[v0:v1] = pk_b.view(torch.int32).view(v1 - v0, k // 8)
+        w_sc_out[v0:v1] = sc.to(torch.float16)
+    return w_q4_out, w_sc_out
 
 
 class PclqSharedScratch:
@@ -112,7 +146,7 @@ class PclqSharedScratch:
         vocab_size: int,
         hidden_size: int,
         dev: torch.device,
-        max_direct_b: int = 16,
+        max_direct_b: int = 64,
         need_bf16_unpack: bool = False,
     ):
         self.dev = dev
@@ -124,11 +158,15 @@ class PclqSharedScratch:
         self.sc_multi = torch.empty((4, max_direct_b, hidden_size // 64), device=dev, dtype=torch.float32)
         self.lm_xq = torch.empty((max_direct_b, hidden_size), device=dev, dtype=torch.int8)
         self.lm_xsc = torch.empty((max_direct_b,), device=dev, dtype=torch.float32)
+        self.lm_gsum = torch.empty((max_direct_b, hidden_size // 64), device=dev, dtype=torch.int32)
         self.logits_bat = torch.empty((max_direct_b, vocab_size), device=dev, dtype=torch.float32)
-        self.sk_buf = torch.empty((4 * max_direct_b * max(19968, hidden_size),), device=dev, dtype=torch.float32)
+        max_nb = ((4 * max_k + hidden_size) // 128) + 64
+        sk_elems = max(max_nb * 16 * 256, 8 * 16 * max(max_k, hidden_size))
+        self.sk_buf = torch.empty((sk_elems,), device=dev, dtype=torch.float32)
+        self.sk_done = torch.zeros((max_nb,), device=dev, dtype=torch.int32)
         self.w_i8 = torch.empty((max_proj_elems,), device=dev, dtype=torch.int8)
         self.w_bf16 = torch.empty((max_proj_elems if need_bf16_unpack else 0,), device=dev, dtype=torch.bfloat16)
-        self.tile_scales = torch.empty((max_proj_elems // 16384 + 16,), device=dev, dtype=torch.float32)
+        self.tile_scales = torch.empty((max_proj_elems // 16384 + 64,), device=dev, dtype=torch.float32)
         self._xq_pf = torch.empty((0,), device=dev, dtype=torch.int8)
         self._sc_pf = torch.empty((0,), device=dev, dtype=torch.float32)
 
@@ -148,48 +186,13 @@ class PclqSharedScratch:
         return self.w_bf16[:need]
 
 
-class StaticMuseCache:
-    """Zero-fragmentation, CUDA-Graph-compatible static BF16 KV cache."""
-
-    def __init__(self, n_layers: int, batch_size: int, n_kv_heads: int, max_seq: int, head_dim: int, dev: torch.device):
-        self.n_layers = n_layers
-        self.batch_size = batch_size
-        self.max_seq = max_seq
-        self.k_caches = [
-            torch.zeros((batch_size, n_kv_heads, max_seq, head_dim), device=dev, dtype=torch.bfloat16)
-            for _ in range(n_layers)
-        ]
-        self.v_caches = [
-            torch.zeros((batch_size, n_kv_heads, max_seq, head_dim), device=dev, dtype=torch.bfloat16)
-            for _ in range(n_layers)
-        ]
-        self.mode = "prefill"
-        self.prefill_len = 0
-        self.write_pos_gpu = torch.zeros((1,), device=dev, dtype=torch.long)
-
-    def get_seq_length(self, layer_idx: int = 0) -> int:
-        return self.prefill_len
-
-    def update(self, key_states: torch.Tensor, value_states: torch.Tensor, layer_idx: int, cache_kwargs=None):
-        kc = self.k_caches[layer_idx]
-        vc = self.v_caches[layer_idx]
-        if self.mode == "prefill":
-            t = key_states.shape[2]
-            kc[:, :, :t, :].copy_(key_states)
-            vc[:, :, :t, :].copy_(value_states)
-            return kc[:, :, :t, :], vc[:, :, :t, :]
-        kc.index_copy_(2, self.write_pos_gpu, key_states)
-        vc.index_copy_(2, self.write_pos_gpu, value_states)
-        return kc, vc
-
-
 class PclqPolarConstPool:
-    """Shares constant per-(rate, blk_k, blk_n) Polar masks & modal LUTs across all layers (<40 KB GPU)."""
+    """Shares constant per-(rate, blk_k, blk_n) Polar masks, modal LUTs, Reg-L0 & Multi-Symbol LUTs."""
 
     def __init__(self, dev: torch.device):
         self.dev = dev
         self._pol: dict[tuple[float, int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
-        self._dec: dict[tuple[float, int], dict] = {}
+        self._dec: dict[tuple[float, int, int, int], dict[str, Any]] = {}
 
     def get_polar(self, rt_proj: dict) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         key = (round(float(rt_proj["rate"]), 2), int(rt_proj["blk_k"]), int(rt_proj["blk_n"]))
@@ -201,13 +204,29 @@ class PclqPolarConstPool:
             )
         return self._pol[key]
 
-    def get_dec_gpu(self, rt_proj: dict) -> dict:
-        key = (round(float(rt_proj["rate"]), 2), int(rt_proj["modal_di"]))
+    def get_dec_gpu(self, rt_proj: dict) -> dict[str, Any]:
+        rt_mode = int(rt_proj["rt_mode"])
+        b_raw = int(rt_proj["b_raw"])
+        key = (round(float(rt_proj["rate"]), 2), int(rt_proj["modal_di"]), rt_mode, b_raw)
         if key not in self._dec:
             d0, d1 = rt_proj["dec0"], rt_proj["dec1"]
+            reg_lut32_np = build_reg_lut32_from_fast_w(d0["fast_w"], rt_mode)
+            if rt_mode == MODE_A_G2 and b_raw == 0:
+                fw2_val_np, fw2_len_np = build_multisym_g2_lut(d0["fast_w"], b_raw)
+                fw2_cov = float((fw2_len_np != 0).mean())
+                fw2_val_t = torch.from_numpy(fw2_val_np).to(self.dev).contiguous()
+                fw2_len_t = torch.from_numpy(fw2_len_np).to(self.dev).contiguous()
+            else:
+                fw2_cov = 0.0
+                fw2_val_t = None
+                fw2_len_t = None
+
             self._dec[key] = {
                 "fw0": torch.from_numpy(d0["fast_w"]).to(self.dev).contiguous(),
                 "fl0": torch.from_numpy(d0["fast_l"]).to(self.dev).contiguous(),
+                "fc0_np": np.ascontiguousarray(d0["first_code"], dtype=np.uint32),
+                "fi0_np": np.ascontiguousarray(d0["first_idx"], dtype=np.uint16),
+                "cl0_np": np.ascontiguousarray(d0["count_len"], dtype=np.uint16),
                 "fc0": torch.from_numpy(d0["first_code"]).to(self.dev).contiguous(),
                 "fi0": torch.from_numpy(d0["first_idx"]).to(self.dev).contiguous(),
                 "cl0": torch.from_numpy(d0["count_len"]).to(self.dev).contiguous(),
@@ -216,18 +235,36 @@ class PclqPolarConstPool:
                 "is_rle0": int(d0["is_rle"]),
                 "fw1": torch.from_numpy(d1["fast_w"]).to(self.dev).contiguous(),
                 "fl1": torch.from_numpy(d1["fast_l"]).to(self.dev).contiguous(),
+                "fc1_np": np.ascontiguousarray(d1["first_code"], dtype=np.uint32),
+                "fi1_np": np.ascontiguousarray(d1["first_idx"], dtype=np.uint16),
+                "cl1_np": np.ascontiguousarray(d1["count_len"], dtype=np.uint16),
                 "fc1": torch.from_numpy(d1["first_code"]).to(self.dev).contiguous(),
                 "fi1": torch.from_numpy(d1["first_idx"]).to(self.dev).contiguous(),
                 "cl1": torch.from_numpy(d1["count_len"]).to(self.dev).contiguous(),
                 "sp1": torch.from_numpy(d1["sorted_payload"]).to(self.dev).contiguous(),
                 "ml1": int(d1["max_len"]),
                 "is_rle1": int(d1["is_rle"]),
+                "reg_lut32": torch.from_numpy(reg_lut32_np).to(self.dev).contiguous(),
+                "fw2_val": fw2_val_t,
+                "fw2_len": fw2_len_t,
+                "fw2_cov": fw2_cov,
             }
         return self._dec[key]
 
 
+def _make_canon_slow_c(fc_np: np.ndarray, fi_np: np.ndarray, cl_np: np.ndarray, ml: int, sp_ptr: int) -> CanonSlowDevC:
+    s = CanonSlowDevC()
+    for i in range(min(22, len(fc_np))):
+        s.first_code[i] = int(fc_np[i])
+        s.first_idx[i] = int(fi_np[i])
+        s.count_len[i] = int(cl_np[i])
+    s.max_len = int(ml)
+    s.sorted_payload = int(sp_ptr)
+    return s
+
+
 class PclqLinear(nn.Module):
-    """Dedicated single-GPU PCLQ-RT v1 Linear supporting M=1 DP4A, M=2..16 TC MMA, M>16 Prefill TC IGEMM."""
+    """Cross-GPU Kumiko Runtime v2 PCLQ Linear (R1 Stream-K, R2 M16, R3 Fused M64, R4 128x128 IGEMM)."""
 
     def __init__(
         self,
@@ -236,6 +273,10 @@ class PclqLinear(nn.Module):
         scratch: PclqSharedScratch,
         const_pool: PclqPolarConstPool,
         dev: torch.device,
+        lut_mode: int = LUT_SMEM_TEX_DUAL,
+        enable_multisym_lut: bool | str = "auto",
+        num_sms: int = 0,
+        ctas_per_sm: int = 3,
     ):
         super().__init__()
         self.out_features = int(rt_proj["shape"][0])
@@ -252,18 +293,17 @@ class PclqLinear(nn.Module):
         self.n_outliers = int(rt_proj["n_outliers"])
         self.lib = lib
         self.scratch = scratch
+        self.lut_mode = int(lut_mode)
+        self.enable_multisym_lut = enable_multisym_lut
+        self.num_sms = int(num_sms)
+        self.ctas_per_sm = int(ctas_per_sm)
 
-        # Adaptive deterministic Split-K (zero atomicAdd)
         if self.n_nblk <= 4 and self.n_kblk >= 16:
-            self.outer_sk_m1, self.outer_sk_m16 = 8, 8
-        elif self.n_nblk <= 40 and self.n_kblk >= 16:
-            self.outer_sk_m1, self.outer_sk_m16 = 2, 2
-        elif self.n_nblk <= 60 and self.n_kblk >= 64:
-            self.outer_sk_m1, self.outer_sk_m16 = 3, 2
+            self.outer_sk_m16 = 8
         elif self.n_nblk <= 60 and self.n_kblk >= 16:
-            self.outer_sk_m1, self.outer_sk_m16 = 2, 2
+            self.outer_sk_m16 = 2
         else:
-            self.outer_sk_m1, self.outer_sk_m16 = 1, 1
+            self.outer_sk_m16 = 1
 
         self.register_buffer("rt_buf", rt_proj["rt_buf"].to(dev).contiguous(), persistent=False)
         self.register_buffer("tile_off_16b", rt_proj["tile_off_16b"].to(dev).contiguous(), persistent=False)
@@ -280,6 +320,53 @@ class PclqLinear(nn.Module):
         self.info_mask_T, self.dither_T, self.prefix_popc_T = const_pool.get_polar(rt_proj)
         self.dec = const_pool.get_dec_gpu(rt_proj)
 
+    def _use_multisym_fw2(self) -> bool:
+        d = self.dec
+        if d["fw2_val"] is None or d["fw2_len"] is None:
+            return False
+        if isinstance(self.enable_multisym_lut, str) and self.enable_multisym_lut == "auto":
+            # Only enable 2-pair multi-symbol LUT when hit coverage >= 70% (avoids 99.96% warp divergence at 4.0b!)
+            return float(d.get("fw2_cov", 0.0)) >= 0.70
+        return bool(self.enable_multisym_lut)
+
+    def to_c_desc(self) -> KrtProjDescC:
+        d = self.dec
+        use_fw2 = self._use_multisym_fw2()
+        return KrtProjDescC(
+            rt_buf=self.rt_buf.data_ptr(),
+            tile_off_16b=self.tile_off_16b.data_ptr(),
+            info_mask_T=self.info_mask_T.data_ptr(),
+            dither_T=self.dither_T.data_ptr(),
+            prefix_popc_T=self.prefix_popc_T.data_ptr(),
+            fast_w0=d["fw0"].data_ptr(),
+            fast_l0=d["fl0"].data_ptr(),
+            fast_w1=d["fw1"].data_ptr(),
+            fast_l1=d["fl1"].data_ptr(),
+            reg_lut32=d["reg_lut32"].data_ptr(),
+            fast_w2_val=d["fw2_val"].data_ptr() if use_fw2 else 0,
+            fast_w2_len=d["fw2_len"].data_ptr() if use_fw2 else 0,
+            slow0=_make_canon_slow_c(d["fc0_np"], d["fi0_np"], d["cl0_np"], d["ml0"], d["sp0"].data_ptr()),
+            slow1=_make_canon_slow_c(d["fc1_np"], d["fi1_np"], d["cl1_np"], d["ml1"], d["sp1"].data_ptr()),
+            su=self.su_f32.data_ptr(),
+            sv=self.sv_f32.data_ptr(),
+            s2=self.s2_f32.data_ptr(),
+            ol_n=self.ol_n.data_ptr() if self.ol_n is not None else 0,
+            ol_k=self.ol_k.data_ptr() if self.ol_k is not None else 0,
+            ol_dv=self.ol_dv.data_ptr() if self.ol_dv is not None else 0,
+            n_outliers=self.n_outliers,
+            N=self.out_features,
+            K=self.in_features,
+            blk_k=self.blk_k,
+            n_kblk=self.n_kblk,
+            n_nblk=self.n_nblk,
+            rt_mode=self.rt_mode,
+            b_raw=self.b_raw,
+            is_rle0=d["is_rle0"],
+            is_rle1=d["is_rle1"],
+            k0=self.k0,
+            max_tile_bytes=self.max_tile_bytes,
+        )
+
     def _apply_outliers(self, xq: torch.Tensor, xsc: torch.Tensor, y: torch.Tensor, M: int, stream: int) -> None:
         if self.n_outliers > 0:
             self.lib.launch_pclq_outlier_fixup(
@@ -295,27 +382,20 @@ class PclqLinear(nn.Module):
         y_out = torch.empty((M, self.out_features), device=device, dtype=torch.bfloat16)
 
         if M == 1:
-            self.lib.launch_pclq_gemv_m1(
-                self.rt_buf.data_ptr(), self.tile_off_16b.data_ptr(),
-                self.info_mask_T.data_ptr(), self.dither_T.data_ptr(), self.prefix_popc_T.data_ptr(),
-                d["fw0"].data_ptr(), d["fl0"].data_ptr(), d["fw1"].data_ptr(), d["fl1"].data_ptr(),
-                d["fc0"].data_ptr(), d["fi0"].data_ptr(), d["cl0"].data_ptr(), d["ml0"], d["sp0"].data_ptr(),
-                d["fc1"].data_ptr(), d["fi1"].data_ptr(), d["cl1"].data_ptr(), d["ml1"], d["sp1"].data_ptr(),
-                xq.data_ptr(), xsc.data_ptr(), self.sv_f32.data_ptr(),
-                y_out.data_ptr(), sc.sk_buf.data_ptr(),
-                self.rt_mode, self.blk_k, self.b_raw, d["is_rle0"], d["is_rle1"],
-                self.out_features, self.n_kblk, self.k0, self.max_tile_bytes, self.outer_sk_m1, stream,
+            launch_krt_streamk_multi_m1_py(
+                [self], xq.unsqueeze(0), xsc.unsqueeze(0), [y_out], sc,
+                lut_mode=self.lut_mode, num_sms=self.num_sms, ctas_per_sm=self.ctas_per_sm,
+                enable_multisym_lut=self._use_multisym_fw2(), stream=stream,
             )
-            self._apply_outliers(xq, xsc, y_out, 1, stream)
             return y_out.view(*orig_shape, self.out_features)
 
-        if M <= sc.max_direct_b and self.b_raw == 0:
+        if M <= 16 and self.b_raw == 0:
             self.lib.launch_pclq_mma_m16(
                 self.rt_buf.data_ptr(), self.tile_off_16b.data_ptr(),
                 self.info_mask_T.data_ptr(), self.dither_T.data_ptr(), self.prefix_popc_T.data_ptr(),
                 d["fw0"].data_ptr(), d["fl0"].data_ptr(), d["fw1"].data_ptr(), d["fl1"].data_ptr(),
-                d["fc0"].data_ptr(), d["fi0"].data_ptr(), d["cl0"].data_ptr(), d["ml0"], d["sp0"].data_ptr(),
-                d["fc1"].data_ptr(), d["fi1"].data_ptr(), d["cl1"].data_ptr(), d["ml1"], d["sp1"].data_ptr(),
+                d["fc0_np"].ctypes.data, d["fi0_np"].ctypes.data, d["cl0_np"].ctypes.data, d["ml0"], d["sp0"].data_ptr(),
+                d["fc1_np"].ctypes.data, d["fi1_np"].ctypes.data, d["cl1_np"].ctypes.data, d["ml1"], d["sp1"].data_ptr(),
                 xq.data_ptr(), xsc.data_ptr(), self.sv_f32.data_ptr(),
                 y_out.data_ptr(), sc.sk_buf.data_ptr(),
                 self.rt_mode, self.blk_k, d["is_rle0"], d["is_rle1"],
@@ -324,6 +404,21 @@ class PclqLinear(nn.Module):
             self._apply_outliers(xq, xsc, y_out, M, stream)
             return y_out.view(*orig_shape, self.out_features)
 
+        if M <= 64 and self.b_raw == 0 and hasattr(self.lib, "launch_krt_fused_mma_m64"):
+            rc = self.lib.launch_krt_fused_mma_m64(
+                self.rt_buf.data_ptr(), self.tile_off_16b.data_ptr(),
+                self.info_mask_T.data_ptr(), self.dither_T.data_ptr(), self.prefix_popc_T.data_ptr(),
+                d["fw0"].data_ptr(), d["fl0"].data_ptr(), d["fw1"].data_ptr(), d["fl1"].data_ptr(),
+                d["fc0_np"].ctypes.data, d["fi0_np"].ctypes.data, d["cl0_np"].ctypes.data, d["ml0"], d["sp0"].data_ptr(),
+                d["fc1_np"].ctypes.data, d["fi1_np"].ctypes.data, d["cl1_np"].ctypes.data, d["ml1"], d["sp1"].data_ptr(),
+                xq.data_ptr(), xsc.data_ptr(), self.sv_f32.data_ptr(), y_out.data_ptr(),
+                self.rt_mode, self.blk_k, d["is_rle0"], d["is_rle1"],
+                M, self.out_features, self.n_kblk, self.k0, self.max_tile_bytes, stream,
+            )
+            if rc == 0:
+                self._apply_outliers(xq, xsc, y_out, M, stream)
+                return y_out.view(*orig_shape, self.out_features)
+
         if self.b_raw == 0:
             w_i8 = sc.w_i8[: self.out_features * self.in_features].view(self.out_features, self.in_features)
             ts = sc.tile_scales[: self.n_nblk * self.n_kblk]
@@ -331,8 +426,8 @@ class PclqLinear(nn.Module):
                 self.rt_buf.data_ptr(), self.tile_off_16b.data_ptr(),
                 self.info_mask_T.data_ptr(), self.dither_T.data_ptr(), self.prefix_popc_T.data_ptr(),
                 d["fw0"].data_ptr(), d["fl0"].data_ptr(), d["fw1"].data_ptr(), d["fl1"].data_ptr(),
-                d["fc0"].data_ptr(), d["fi0"].data_ptr(), d["cl0"].data_ptr(), d["ml0"], d["sp0"].data_ptr(),
-                d["fc1"].data_ptr(), d["fi1"].data_ptr(), d["cl1"].data_ptr(), d["ml1"], d["sp1"].data_ptr(),
+                d["fc0_np"].ctypes.data, d["fi0_np"].ctypes.data, d["cl0_np"].ctypes.data, d["ml0"], d["sp0"].data_ptr(),
+                d["fc1_np"].ctypes.data, d["fi1_np"].ctypes.data, d["cl1_np"].ctypes.data, d["ml1"], d["sp1"].data_ptr(),
                 w_i8.data_ptr(), ts.data_ptr(),
                 self.rt_mode, self.blk_k, 0, d["is_rle0"], d["is_rle1"],
                 self.out_features, self.n_kblk, self.k0, self.max_tile_bytes, stream,
@@ -349,8 +444,8 @@ class PclqLinear(nn.Module):
                 self.rt_buf.data_ptr(), self.tile_off_16b.data_ptr(),
                 self.info_mask_T.data_ptr(), self.dither_T.data_ptr(), self.prefix_popc_T.data_ptr(),
                 d["fw0"].data_ptr(), d["fl0"].data_ptr(), d["fw1"].data_ptr(), d["fl1"].data_ptr(),
-                d["fc0"].data_ptr(), d["fi0"].data_ptr(), d["cl0"].data_ptr(), d["ml0"], d["sp0"].data_ptr(),
-                d["fc1"].data_ptr(), d["fi1"].data_ptr(), d["cl1"].data_ptr(), d["ml1"], d["sp1"].data_ptr(),
+                d["fc0_np"].ctypes.data, d["fi0_np"].ctypes.data, d["cl0_np"].ctypes.data, d["ml0"], d["sp0"].data_ptr(),
+                d["fc1_np"].ctypes.data, d["fi1_np"].ctypes.data, d["cl1_np"].ctypes.data, d["ml1"], d["sp1"].data_ptr(),
                 w_bf.data_ptr(), 0,
                 self.rt_mode, self.blk_k, self.b_raw, d["is_rle0"], d["is_rle1"],
                 self.out_features, self.n_kblk, self.k0, self.max_tile_bytes, stream,
@@ -364,7 +459,7 @@ class PclqLinear(nn.Module):
         x2d = x.reshape(-1, self.in_features).contiguous()
         M = x2d.shape[0]
         stream = torch.cuda.current_stream(x.device).cuda_stream
-        if M <= self.scratch.max_direct_b:
+        if M <= self.scratch.max_direct_b and self.in_features <= self.scratch.xq_bat.shape[1]:
             xq = self.scratch.xq_bat[:M, : self.in_features]
             xsc = self.scratch.sc_bat[:M, : self.n_kblk]
         else:
@@ -376,16 +471,19 @@ class PclqLinear(nn.Module):
         return self.forward_prepped(xq, xsc, M, orig_shape, x.device)
 
 
-def launch_pclq_multi_m1_py(
+def launch_krt_streamk_multi_m1_py(
     projs: list[PclqLinear],
     xq_m: torch.Tensor,
     sc_m: torch.Tensor,
     y_outs: list[torch.Tensor],
     scratch: PclqSharedScratch,
-    outer_sk: int,
-    stream: int,
+    lut_mode: int = LUT_SMEM_TEX_DUAL,
+    num_sms: int = 0,
+    ctas_per_sm: int = 3,
+    enable_multisym_lut: bool = True,
+    stream: int = 0,
 ) -> None:
-    """Invoke fused k_pclq_multi_m1 for 2 or 4 projections sharing (rt_mode, blk_k, b_raw)."""
+    """Invoke v2 Persistent Stream-K `k_krt_streamk_multi_m1` for 1..4 projections."""
     n = len(projs)
     p0 = projs[0]
     vp_arr = ctypes.c_void_p * 4
@@ -403,14 +501,17 @@ def launch_pclq_multi_m1_py(
     fl0s = _ptrs(lambda p: p.dec["fl0"].data_ptr())
     fw1s = _ptrs(lambda p: p.dec["fw1"].data_ptr())
     fl1s = _ptrs(lambda p: p.dec["fl1"].data_ptr())
-    fc0s = _ptrs(lambda p: p.dec["fc0"].data_ptr())
-    fi0s = _ptrs(lambda p: p.dec["fi0"].data_ptr())
-    cl0s = _ptrs(lambda p: p.dec["cl0"].data_ptr())
+    reg_luts = _ptrs(lambda p: p.dec["reg_lut32"].data_ptr())
+    fw2_vals = _ptrs(lambda p: p.dec["fw2_val"].data_ptr() if (enable_multisym_lut and p.dec["fw2_val"] is not None) else 0)
+    fw2_lens = _ptrs(lambda p: p.dec["fw2_len"].data_ptr() if (enable_multisym_lut and p.dec["fw2_len"] is not None) else 0)
+    fc0s = _ptrs(lambda p: p.dec["fc0_np"].ctypes.data)
+    fi0s = _ptrs(lambda p: p.dec["fi0_np"].ctypes.data)
+    cl0s = _ptrs(lambda p: p.dec["cl0_np"].ctypes.data)
     ml0s = _ints(lambda p: p.dec["ml0"])
     sp0s = _ptrs(lambda p: p.dec["sp0"].data_ptr())
-    fc1s = _ptrs(lambda p: p.dec["fc1"].data_ptr())
-    fi1s = _ptrs(lambda p: p.dec["fi1"].data_ptr())
-    cl1s = _ptrs(lambda p: p.dec["cl1"].data_ptr())
+    fc1s = _ptrs(lambda p: p.dec["fc1_np"].ctypes.data)
+    fi1s = _ptrs(lambda p: p.dec["fi1_np"].ctypes.data)
+    cl1s = _ptrs(lambda p: p.dec["cl1_np"].ctypes.data)
     ml1s = _ints(lambda p: p.dec["ml1"])
     sp1s = _ptrs(lambda p: p.dec["sp1"].data_ptr())
     x_i8s = vp_arr(*([xq_m[i].data_ptr() for i in range(n)] + [0] * (4 - n)))
@@ -420,174 +521,105 @@ def launch_pclq_multi_m1_py(
     Ns = _ints(lambda p: p.out_features)
     max_tb = max(p.max_tile_bytes for p in projs)
 
-    p0.lib.launch_pclq_multi_m1(
+    p0.lib.launch_krt_streamk_multi_m1(
         n,
         ctypes.byref(rt_bufs), ctypes.byref(t_offs),
         ctypes.byref(fw0s), ctypes.byref(fl0s), ctypes.byref(fw1s), ctypes.byref(fl1s),
+        ctypes.byref(reg_luts), ctypes.byref(fw2_vals), ctypes.byref(fw2_lens),
         ctypes.byref(fc0s), ctypes.byref(fi0s), ctypes.byref(cl0s), ctypes.byref(ml0s), ctypes.byref(sp0s),
         ctypes.byref(fc1s), ctypes.byref(fi1s), ctypes.byref(cl1s), ctypes.byref(ml1s), ctypes.byref(sp1s),
         ctypes.byref(x_i8s), ctypes.byref(x_scs), ctypes.byref(svs),
-        ctypes.byref(ys), scratch.sk_buf.data_ptr(), ctypes.byref(Ns),
+        ctypes.byref(ys), scratch.sk_buf.data_ptr(), scratch.sk_done.data_ptr(), ctypes.byref(Ns),
         p0.info_mask_T.data_ptr(), p0.dither_T.data_ptr(), p0.prefix_popc_T.data_ptr(),
         p0.rt_mode, p0.blk_k, p0.b_raw, p0.dec["is_rle0"], p0.dec["is_rle1"],
-        p0.n_kblk, p0.k0, max_tb, outer_sk, stream,
+        p0.n_kblk, p0.k0, max_tb, int(lut_mode), int(num_sms), int(ctas_per_sm), stream,
     )
     for i, p in enumerate(projs):
         if p.n_outliers > 0:
             p._apply_outliers(xq_m[i], sc_m[i], y_outs[i], 1, stream)
 
 
-class PclqInt8LMHead(nn.Module):
-    """Per-row INT8 LM Head with fused output_multiplier & logit softcapping."""
+# Backward-compatible v1 helper name
+def launch_pclq_multi_m1_py(projs, xq_m, sc_m, y_outs, scratch, outer_sk, stream) -> None:
+    launch_krt_streamk_multi_m1_py(projs, xq_m, sc_m, y_outs, scratch, stream=stream)
 
-    def __init__(self, w_bf16_cpu: torch.Tensor, lib: ctypes.CDLL, scratch: PclqSharedScratch, dev: torch.device, text_cfg):
+
+class PclqQuantLMHead(nn.Module):
+    """Quantized LM-Head supporting Q4_0 Group-64 (`0.68 GiB`) or per-row INT8 (`1.25 GiB`)."""
+
+    def __init__(
+        self,
+        w_bf16_cpu: torch.Tensor,
+        lib: ctypes.CDLL,
+        scratch: PclqSharedScratch,
+        dev: torch.device,
+        text_cfg,
+        lm_head_dtype: str = "q4",
+    ):
         super().__init__()
         self.vocab_size, self.in_features = w_bf16_cpu.shape
         self.lib = lib
         self.scratch = scratch
+        self.dtype_mode = 1 if lm_head_dtype.lower() in ("q4", "q4_0") else 0
         self.out_mult = float(getattr(text_cfg, "output_multiplier", 1.0) or 1.0)
         self.softcap = float(getattr(text_cfg, "final_logit_softcapping", 0.0) or 0.0)
-        w_f = w_bf16_cpu.float()
-        amax = w_f.abs().amax(dim=1).clamp(min=1e-8)
-        w_sc = (amax / 127.0).contiguous()
-        w_i8 = (w_f / w_sc.unsqueeze(1)).round().clamp(-127, 127).to(torch.int8).contiguous()
-        self.register_buffer("w_i8", w_i8.to(dev), persistent=False)
-        self.register_buffer("w_sc", w_sc.to(dev), persistent=False)
+        if self.dtype_mode == 1:
+            w_q4, w_sc = quantize_lm_head_q4(w_bf16_cpu)
+            self.register_buffer("w_pack", w_q4.to(dev).contiguous(), persistent=False)
+            self.register_buffer("w_sc", w_sc.to(dev).contiguous(), persistent=False)
+        else:
+            w_f = w_bf16_cpu.float()
+            amax = w_f.abs().amax(dim=1).clamp(min=1e-8)
+            w_sc = (amax / 127.0).contiguous()
+            w_i8 = (w_f / w_sc.unsqueeze(1)).round().clamp(-127, 127).to(torch.int8).contiguous()
+            self.register_buffer("w_pack", w_i8.to(dev), persistent=False)
+            self.register_buffer("w_sc", w_sc.to(dev), persistent=False)
+
+    def to_c_desc(self) -> KrtLmHeadDescC:
+        return KrtLmHeadDescC(
+            mode=self.dtype_mode,
+            w_pack=self.w_pack.data_ptr(),
+            w_sc=self.w_sc.data_ptr(),
+            out_mult=self.out_mult,
+            softcap=self.softcap,
+            vocab_size=self.vocab_size,
+        )
 
     def forward(self, x: torch.Tensor, apply_cap: bool = True) -> torch.Tensor:
         orig_shape = x.shape[:-1]
         x2d = x.reshape(-1, self.in_features).contiguous()
         M = x2d.shape[0]
-        if M <= self.scratch.max_direct_b:
-            stream = torch.cuda.current_stream(x.device).cuda_stream
-            out = self.scratch.logits_bat[:M, : self.vocab_size]
+        stream = torch.cuda.current_stream(x.device).cuda_stream
+        out = self.scratch.logits_bat[:M, : self.vocab_size] if M <= self.scratch.max_direct_b else torch.empty((M, self.vocab_size), device=x.device, dtype=torch.float32)
+        xq = self.scratch.lm_xq[:M] if M <= self.scratch.max_direct_b else torch.empty((M, self.in_features), device=x.device, dtype=torch.int8)
+        xsc = self.scratch.lm_xsc[:M] if M <= self.scratch.max_direct_b else torch.empty((M,), device=x.device, dtype=torch.float32)
+        om = self.out_mult if apply_cap else 1.0
+        sc = self.softcap if apply_cap else 0.0
+        if self.dtype_mode == 1:
+            gsum = self.scratch.lm_gsum[:M] if M <= self.scratch.max_direct_b else torch.empty((M, self.in_features // 64), device=x.device, dtype=torch.int32)
+            self.lib.launch_krt_q4_lmhead_softcap(
+                x2d.data_ptr(), xq.data_ptr(), xsc.data_ptr(), gsum.data_ptr(),
+                self.w_pack.data_ptr(), self.w_sc.data_ptr(), out.data_ptr(),
+                om, sc, M, self.vocab_size, self.in_features, stream,
+            )
+        else:
             self.lib.launch_pclq_int8_lmhead_softcap(
-                x2d.data_ptr(), self.scratch.lm_xq[:M].data_ptr(), self.scratch.lm_xsc[:M].data_ptr(),
-                self.w_i8.data_ptr(), self.w_sc.data_ptr(), out.data_ptr(),
-                self.out_mult if apply_cap else 1.0,
-                self.softcap if apply_cap else 0.0,
-                M, self.vocab_size, self.in_features, stream,
+                x2d.data_ptr(), xq.data_ptr(), xsc.data_ptr(),
+                self.w_pack.data_ptr(), self.w_sc.data_ptr(), out.data_ptr(),
+                om, sc, M, self.vocab_size, self.in_features, stream,
             )
-            return out.view(*orig_shape, self.vocab_size)
-        logits = torch.matmul(x2d.to(torch.bfloat16), (self.w_i8.to(torch.bfloat16) * self.w_sc.to(torch.bfloat16).unsqueeze(1)).T).float()
-        if apply_cap:
-            if self.out_mult != 1.0:
-                logits = logits * self.out_mult
-            if self.softcap > 0.0:
-                logits = torch.tanh(logits / self.softcap) * self.softcap
-        return logits.view(*orig_shape, self.vocab_size)
+        return out.view(*orig_shape, self.vocab_size)
 
 
-def bind_fused_pclq_layer_forwards(ly: MuseGlimmerTextDecoderLayer, scratch: PclqSharedScratch, lib: ctypes.CDLL) -> None:
-    """Bind fused Multi-Proj + SiLU*Up + Sigmoid*Attn forward paths onto MuseGlimmerTextDecoderLayer."""
-    mlp = ly.mlp
-    orig_mlp_fwd = mlp.forward
-
-    def _fused_mlp_fwd(x: torch.Tensor) -> torch.Tensor:
-        gp: PclqLinear = mlp.gate_proj
-        up: PclqLinear = mlp.up_proj
-        dn: PclqLinear = mlp.down_proj
-        k = gp.in_features
-        orig_shape = x.shape[:-1]
-        x2d = x.reshape(-1, k).contiguous()
-        M = x2d.shape[0]
-        if M <= scratch.max_direct_b:
-            stream = torch.cuda.current_stream(x.device).cuda_stream
-            xq_m = scratch.xq_multi[:2, :M, :k].contiguous()
-            sc_m = scratch.sc_multi[:2, :M, : gp.n_kblk].contiguous()
-            lib.launch_pclq_prep_multi_i8_blk_bf16(
-                x2d.data_ptr(), 0, 0.0,
-                gp.su_f32.data_ptr(), up.su_f32.data_ptr(), 0, 0,
-                gp.s2_f32.data_ptr(), up.s2_f32.data_ptr(), 0, 0,
-                xq_m.data_ptr(), sc_m.data_ptr(), 2, M, k, gp.blk_k, stream,
-            )
-            if M == 1 and gp.rt_mode == up.rt_mode and gp.blk_k == up.blk_k and gp.b_raw == up.b_raw:
-                g_out = torch.empty((1, gp.out_features), device=x.device, dtype=torch.bfloat16)
-                u_out = torch.empty((1, up.out_features), device=x.device, dtype=torch.bfloat16)
-                launch_pclq_multi_m1_py([gp, up], xq_m, sc_m, [g_out, u_out], scratch, outer_sk=1, stream=stream)
-            else:
-                g_out = gp.forward_prepped(xq_m[0], sc_m[0], M, (M,), x.device)
-                u_out = up.forward_prepped(xq_m[1], sc_m[1], M, (M,), x.device)
-            k_m = dn.in_features
-            xq_d = scratch.xq_bat[:M, :k_m]
-            sc_d = scratch.sc_bat[:M, : dn.n_kblk]
-            lib.launch_pclq_silu_mul_prep_i8_blk_bf16(
-                g_out.data_ptr(), u_out.data_ptr(), dn.su_f32.data_ptr(), dn.s2_f32.data_ptr(),
-                xq_d.data_ptr(), sc_d.data_ptr(), M, k_m, dn.blk_k, stream,
-            )
-            return dn.forward_prepped(xq_d, sc_d, M, orig_shape, x.device)
-        return orig_mlp_fwd(x)
-
-    mlp.forward = _fused_mlp_fwd
-
-    attn = ly.self_attn
-    orig_attn_fwd = attn.forward
-
-    def _fused_attn_fwd(hidden_states: torch.Tensor, position_embeddings=None, attention_mask=None, past_key_values=None, **kwargs):
-        qp: PclqLinear = attn.q_proj
-        kp: PclqLinear = attn.k_proj
-        vp: PclqLinear = attn.v_proj
-        gp: PclqLinear = attn.gate_proj
-        op: PclqLinear = attn.o_proj
-        k = qp.in_features
-        input_shape = hidden_states.shape[:-1]
-        x2d = hidden_states.reshape(-1, k).contiguous()
-        M = x2d.shape[0]
-        if M <= scratch.max_direct_b:
-            stream = torch.cuda.current_stream(hidden_states.device).cuda_stream
-            hidden_shape = (*input_shape, -1, attn.head_dim)
-            xq_m = scratch.xq_multi[:4, :M, :k].contiguous()
-            sc_m = scratch.sc_multi[:4, :M, : qp.n_kblk].contiguous()
-            lib.launch_pclq_prep_multi_i8_blk_bf16(
-                x2d.data_ptr(), 0, 0.0,
-                qp.su_f32.data_ptr(), kp.su_f32.data_ptr(), vp.su_f32.data_ptr(), gp.su_f32.data_ptr(),
-                qp.s2_f32.data_ptr(), kp.s2_f32.data_ptr(), vp.s2_f32.data_ptr(), gp.s2_f32.data_ptr(),
-                xq_m.data_ptr(), sc_m.data_ptr(), 4, M, k, qp.blk_k, stream,
-            )
-            if M == 1 and len({(p.rt_mode, p.blk_k, p.b_raw) for p in (qp, kp, vp, gp)}) == 1:
-                q_buf = torch.empty((1, qp.out_features), device=hidden_states.device, dtype=torch.bfloat16)
-                k_buf = torch.empty((1, kp.out_features), device=hidden_states.device, dtype=torch.bfloat16)
-                v_buf = torch.empty((1, vp.out_features), device=hidden_states.device, dtype=torch.bfloat16)
-                g_buf = torch.empty((1, gp.out_features), device=hidden_states.device, dtype=torch.bfloat16)
-                launch_pclq_multi_m1_py([qp, kp, vp, gp], xq_m, sc_m, [q_buf, k_buf, v_buf, g_buf], scratch, outer_sk=2, stream=stream)
-            else:
-                q_buf = qp.forward_prepped(xq_m[0], sc_m[0], M, (M,), hidden_states.device)
-                k_buf = kp.forward_prepped(xq_m[1], sc_m[1], M, (M,), hidden_states.device)
-                v_buf = vp.forward_prepped(xq_m[2], sc_m[2], M, (M,), hidden_states.device)
-                g_buf = gp.forward_prepped(xq_m[3], sc_m[3], M, (M,), hidden_states.device)
-
-            query_states = q_buf.view(hidden_shape).transpose(1, 2)
-            key_states = k_buf.view(hidden_shape).transpose(1, 2)
-            value_states = v_buf.view(hidden_shape).transpose(1, 2)
-            query_states = attn.qk_norm(query_states) * attn.qk_scale_factor
-            key_states = attn.qk_norm(key_states)
-            if position_embeddings is not None:
-                cos, sin = position_embeddings
-                query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin)
-            if past_key_values is not None:
-                key_states, value_states = past_key_values.update(key_states, value_states, attn.layer_idx, {})
-
-            attn_iface = ALL_ATTENTION_FUNCTIONS.get_interface(attn.config._attn_implementation, eager_attention_forward)
-            attn_output, attn_weights = attn_iface(
-                attn, query_states, key_states, value_states, attention_mask,
-                dropout=0.0, scaling=attn.scaling, sliding_window=attn.sliding_window, **kwargs,
-            )
-            attn_flat = attn_output.reshape(M, op.in_features).contiguous()
-            xq_o = scratch.xq_bat[:M, : op.in_features]
-            sc_o = scratch.sc_bat[:M, : op.n_kblk]
-            lib.launch_pclq_sigmoid_mul_prep_i8_blk_bf16(
-                attn_flat.data_ptr(), g_buf.data_ptr(), op.su_f32.data_ptr(), op.s2_f32.data_ptr(),
-                xq_o.data_ptr(), sc_o.data_ptr(), M, op.in_features, op.blk_k, stream,
-            )
-            out = op.forward_prepped(xq_o, sc_o, M, input_shape, hidden_states.device)
-            return out, attn_weights
-        return orig_attn_fwd(hidden_states, position_embeddings=position_embeddings, attention_mask=attention_mask, past_key_values=past_key_values, **kwargs)
-
-    attn.forward = _fused_attn_fwd
+PclqInt8LMHead = PclqQuantLMHead
 
 
-class PclqRuntime:
-    """Dedicated single-GPU Kumiko Runtime (krt) v1 for dense PCLQ Transformer checkpoints."""
+class KumikoRuntime:
+    """
+    Kumiko Runtime (`krt`) v2 — Single-GPU Hardware-Adaptive Pure C++/CUDA Inference Runtime.
+    Uses Option 1 Full O(T) Paged KV (`fp8`/`int8`/`q4`/`bf16`), Pure C++ Layer Engine (zero
+    PyTorch ops in decode/verify/prefill), Persisting L2, and optional N-gram Speculative Decoding.
+    """
 
     def __init__(
         self,
@@ -597,29 +629,54 @@ class PclqRuntime:
         use_cuda_graph: bool = True,
         cache_rt_to_disk: bool = True,
         tables_dir: Path | str | None = None,
+        kv_dtype: str = "fp8",
+        lm_head_dtype: str = "q4",
+        lut_backend: str = "auto",
+        enable_multisym_lut: bool | str = "auto",
+        sparse_kv_topk_pages: int = 0,
+        max_prefill_chunk: int = 512,
+        autotune: bool = True,
     ):
         t0 = time.time()
         self.model_dir = Path(model_dir)
         self.base_bf16_dir = Path(base_bf16_dir)
         self.dev = dev
         self.use_cuda_graph = bool(use_cuda_graph)
+        self.kv_dtype = kv_dtype
+        self.lm_head_dtype = lm_head_dtype
+        self.enable_multisym_lut = enable_multisym_lut
+        self.sparse_kv_topk_pages = int(sparse_kv_topk_pages)
+        self.max_prefill_chunk = int(max_prefill_chunk)
 
         self.cfg = MuseGlimmerConfig.from_pretrained(str(base_bf16_dir))
         self.text_cfg = self.cfg.text_config
-        self.text_cfg._attn_implementation = "sdpa"
         self.tok = AutoTokenizer.from_pretrained(str(base_bf16_dir), trust_remote_code=False)
         self.eos_ids = {200001, 200008}
         self.sliding_window = int(self.text_cfg.sliding_window)
 
-        self.lib = load_pclq_sm120_dll()
+        self.lib = load_krt_cuda_lib()
+        self.profile = probe_device_profile(dev.index or 0)
         self.const_pool = PclqPolarConstPool(dev)
 
         l00_path = self.model_dir / "layers" / "L00.pt"
         assert l00_path.is_file(), f"Missing PCLQ layer checkpoint: {l00_path}"
         l00_peek = torch.load(l00_path, map_location="cpu", weights_only=False)
-        rate0 = float(l00_peek["rate"])
-        need_bf16 = rate0 >= 5.5
+        self.rate = float(l00_peek["rate"])
+        need_bf16 = self.rate >= 5.5
         del l00_peek
+
+        # Resolve LUT backend (explicit or probed/cached autotune)
+        if lut_backend in LUT_NAME_TO_ID:
+            self.lut_mode = LUT_NAME_TO_ID[lut_backend]
+            self.ctas_per_sm = int(self.profile["m1_ctas_per_sm"])
+        else:
+            cached = load_cached_tuning(self.profile, f"rate_{self.rate:.2f}")
+            if cached is not None:
+                self.lut_mode = int(cached["lut_mode"])
+                self.ctas_per_sm = int(cached["ctas_per_sm"])
+            else:
+                self.lut_mode = int(self.profile["default_lut_backend"])
+                self.ctas_per_sm = int(self.profile["m1_ctas_per_sm"])
 
         max_proj_elems = self.text_cfg.intermediate_size * self.text_cfg.hidden_size
         self.scratch = PclqSharedScratch(
@@ -628,13 +685,11 @@ class PclqRuntime:
             vocab_size=self.text_cfg.vocab_size,
             hidden_size=self.text_cfg.hidden_size,
             dev=dev,
+            max_direct_b=64,
             need_bf16_unpack=need_bf16,
         )
 
-        self.embed_norm = MuseGlimmerRMSNorm(eps=self.text_cfg.rms_norm_eps, with_scale=False).to(dev)
-        self.rotary_emb = MuseGlimmerTextRotaryEmbedding(self.text_cfg).to(dev)
-
-        # Optional continuous scale overlay (updates su, sv, tile_rms, norms; compressed pkt untouched)
+        # Optional continuous scale overlay
         overlay = None
         ov_p = self.model_dir / "scale_overlay.pt"
         if ov_p.is_file():
@@ -642,18 +697,27 @@ class PclqRuntime:
         self.has_scale_overlay = overlay is not None
 
         loader = ShardWeightLoader(base_bf16_dir)
-        self.embed_w_cpu = loader.get_tensor("model.language_model.embed_tokens.weight").to(torch.bfloat16)
-        self.final_norm = MuseGlimmerRMSNorm(self.text_cfg.hidden_size, eps=self.text_cfg.rms_norm_eps).to(dev, torch.bfloat16)
+        embed_cpu = loader.get_tensor("model.language_model.embed_tokens.weight").to(torch.bfloat16).contiguous()
+        if self.profile["vram_tier"] == 0:
+            self.embed_w = embed_cpu.to(dev)
+            self.embed_on_gpu = True
+        else:
+            self.embed_w = embed_cpu.pin_memory()
+            self.embed_on_gpu = False
+        self.embed_w_cpu = self.embed_w  # compatibility alias
+        self.h2d_stream = torch.cuda.Stream(device=dev)
+
         fn_pt = self.model_dir / "final_norm.pt"
         if overlay is not None and "final_norm" in overlay:
-            self.final_norm.weight.data.copy_(overlay["final_norm"].to(dev, torch.bfloat16))
+            fn_w = overlay["final_norm"]
         elif fn_pt.is_file():
-            fn_sd = torch.load(fn_pt, map_location="cpu", weights_only=False)
-            self.final_norm.weight.data.copy_(fn_sd["model.language_model.norm.weight"].to(dev, torch.bfloat16))
+            fn_w = torch.load(fn_pt, map_location="cpu", weights_only=False)["model.language_model.norm.weight"]
         else:
-            self.final_norm.weight.data.copy_(loader.get_tensor("model.language_model.norm.weight").to(dev, torch.bfloat16))
+            fn_w = loader.get_tensor("model.language_model.norm.weight")
+        self.final_norm_w = fn_w.to(dev, torch.bfloat16).contiguous()
+
         lm_cpu = loader.get_tensor("lm_head.weight")
-        self.lm_head = PclqInt8LMHead(lm_cpu, self.lib, self.scratch, dev, self.text_cfg)
+        self.lm_head = PclqQuantLMHead(lm_cpu, self.lib, self.scratch, dev, self.text_cfg, lm_head_dtype=self.lm_head_dtype)
         del lm_cpu
         loader.close()
 
@@ -661,7 +725,9 @@ class PclqRuntime:
         if cache_rt_to_disk:
             rt_cache_dir.mkdir(parents=True, exist_ok=True)
 
-        self.layers = nn.ModuleList()
+        # Load all layers' PCLQ projections & norms directly on GPU (zero PyTorch DecoderLayer wrapper overhead!)
+        self.layer_projs: list[list[PclqLinear]] = []
+        self.layer_norms: list[dict[str, torch.Tensor]] = []
         for li in range(self.text_cfg.num_hidden_layers):
             rt_file = rt_cache_dir / f"L{li:02d}.pclq_rt"
             if cache_rt_to_disk and rt_file.is_file():
@@ -671,8 +737,7 @@ class PclqRuntime:
                 ly_ov = overlay["layers"][li] if (overlay is not None and li in overlay.get("layers", {})) else None
                 rt_projs = {
                     k: transcode_proj_to_pclq_rt(
-                        pd,
-                        verify=False,
+                        pd, verify=False,
                         proj_overlay=(ly_ov["projs"].get(k) if ly_ov is not None else None),
                         tables_dir=tables_dir,
                     )
@@ -686,120 +751,315 @@ class PclqRuntime:
                     tmp.replace(rt_file)
                 del ld_layer
 
-            with torch.device("meta"):
-                ly = MuseGlimmerTextDecoderLayer(self.text_cfg, li)
-            for nk, nv in rt_layer["norms"].items():
-                getattr(ly, nk).weight = nn.Parameter(nv.to(dev, torch.bfloat16), requires_grad=False)
-            ly.self_attn.qk_norm = MuseGlimmerRMSNorm(eps=self.text_cfg.rms_norm_eps, with_scale=False).to(dev)
-            for blk, pn in MUSE_PROJ_SPECS:
-                sub = getattr(ly, blk)
-                setattr(sub, pn, PclqLinear(rt_layer["projs"][f"{blk}.{pn}"], self.lib, self.scratch, self.const_pool, dev))
-            bind_fused_pclq_layer_forwards(ly, self.scratch, self.lib)
-            self.layers.append(ly.eval())
+            norms_gpu = {nk: nv.to(dev, torch.bfloat16).contiguous() for nk, nv in rt_layer["norms"].items()}
+            projs_li = [
+                PclqLinear(
+                    rt_layer["projs"][f"{blk}.{pn}"], self.lib, self.scratch, self.const_pool, dev,
+                    lut_mode=self.lut_mode, enable_multisym_lut=self.enable_multisym_lut,
+                    num_sms=self.profile["num_sms"], ctas_per_sm=self.ctas_per_sm,
+                )
+                for blk, pn in MUSE_PROJ_SPECS
+            ]
+            self.layer_norms.append(norms_gpu)
+            self.layer_projs.append(projs_li)
             del rt_layer
+
+        # Optional 20-ms first-run micro-autotuner for LUT backend on unseen GPUs
+        if autotune and lut_backend == "auto" and load_cached_tuning(self.profile, f"rate_{self.rate:.2f}") is None:
+            self._run_micro_autotuner()
+
+        # Build Pure C++/CUDA Layer Engine handle
+        self._engine_handle: int | None = None
+        self._build_cpp_engine()
 
         gc.collect()
         torch.cuda.empty_cache()
         self.load_s = round(time.time() - t0, 2)
         self.vram_gb = round(torch.cuda.memory_allocated(dev) / (1024**3), 3)
         print(
-            f"[krt] Loaded {self.model_dir.name} (rate={rate0:.2f}b) in {self.load_s:.1f}s | "
-            f"VRAM={self.vram_gb:.2f} GB | graph={self.use_cuda_graph}",
+            f"[krt v2] Loaded {self.model_dir.name} ({self.rate:.2f}b) on {self.profile['gpu_name']} "
+            f"(sm_{self.profile['cc']}, {self.profile['num_sms']} SMs, L2={self.profile['l2_bytes']//(1024**2)} MiB) "
+            f"in {self.load_s:.1f}s | VRAM={self.vram_gb:.2f} GB | kv={self.kv_dtype} lm={self.lm_head_dtype} "
+            f"lut={LUT_ID_TO_NAME.get(self.lut_mode, self.lut_mode)} multisym={self.enable_multisym_lut}",
             flush=True,
         )
 
-    @torch.no_grad()
-    def generate_greedy(self, prompt_ids: list[int], max_new_tokens: int = 128, max_seq: int = 4096) -> tuple[list[int], dict]:
-        """Single-GPU prefill + CUDA-Graph-captured M=1 greedy generation."""
-        t_start = time.perf_counter()
-        cache = StaticMuseCache(
-            self.text_cfg.num_hidden_layers, 1, self.text_cfg.num_key_value_heads, max_seq, self.text_cfg.head_dim, self.dev,
+    def _run_micro_autotuner(self) -> None:
+        """Fast 20-ms LUT backend & occupancy sweep cached per GPU in ~/.cache/kumiko_runtime/."""
+        probe_proj = self.layer_projs[0][5]  # mlp.gate_proj
+        x_probe = torch.randn((1, probe_proj.in_features), device=self.dev, dtype=torch.bfloat16)
+        best_us = 1e18
+        best_cfg = (self.lut_mode, self.ctas_per_sm)
+        ev0 = torch.cuda.Event(enable_timing=True)
+        ev1 = torch.cuda.Event(enable_timing=True)
+        for lm in (0, 2, 3, 4, 5, 6):
+            cps_opts = (2, 3, 4) if lm < 4 else (8, 12, 16)
+            for cps in cps_opts:
+                probe_proj.lut_mode = lm
+                probe_proj.ctas_per_sm = cps
+                for _ in range(3):
+                    _ = probe_proj(x_probe)
+                torch.cuda.synchronize(self.dev)
+                ev0.record()
+                for _ in range(8):
+                    _ = probe_proj(x_probe)
+                ev1.record()
+                ev1.synchronize()
+                us = ev0.elapsed_time(ev1) * 1000.0 / 8.0
+                if us < best_us:
+                    best_us = us
+                    best_cfg = (lm, cps)
+        self.lut_mode, self.ctas_per_sm = best_cfg
+        for lp in self.layer_projs:
+            for p in lp:
+                p.lut_mode = self.lut_mode
+                p.ctas_per_sm = self.ctas_per_sm
+        save_cached_tuning(
+            self.profile, f"rate_{self.rate:.2f}",
+            {"lut_mode": self.lut_mode, "ctas_per_sm": self.ctas_per_sm, "probe_us": round(best_us, 2)},
         )
+
+    def _build_cpp_engine(self) -> None:
+        tc = self.text_cfg
+        ecfg = KrtEngineConfigC(
+            n_layers=int(tc.num_hidden_layers),
+            hidden_size=int(tc.hidden_size),
+            intermediate_size=int(tc.intermediate_size),
+            n_q_heads=int(tc.num_attention_heads),
+            n_kv_heads=int(tc.num_key_value_heads),
+            head_dim=int(tc.head_dim),
+            vocab_size=int(tc.vocab_size),
+            max_batch_direct=64,
+            kv_n_splits=8 if self.profile["num_sms"] >= 60 else 4,
+            lut_mode=int(self.lut_mode),
+            ctas_per_sm=int(self.ctas_per_sm),
+            sparse_topk_pages=int(self.sparse_kv_topk_pages),
+            sparse_sink_pages=2,
+            sparse_recent_pages=64,
+            rms_norm_eps=float(tc.rms_norm_eps),
+            post_norm_eps=float(getattr(tc, "post_norm_eps", tc.rms_norm_eps)),
+            norm_w_offset=1.0,  # MuseGlimmerTextCenteredRMSNorm uses (1 + weight)
+            final_norm_w_offset=0.0,
+            qk_scale_factor=float(getattr(tc, "qk_scale_factor", 1.0)),
+            attn_scale=1.0 / math.sqrt(float(tc.head_dim)),
+            has_embed_norm=1,
+        )
+        self._engine_handle = self.lib.krt_engine_create(ctypes.byref(ecfg), int(self.max_prefill_chunk))
+        assert self._engine_handle, "krt_engine_create failed"
+        lm_desc = self.lm_head.to_c_desc()
+        rc = self.lib.krt_engine_set_final_and_lmhead(self._engine_handle, self.final_norm_w.data_ptr(), ctypes.byref(lm_desc))
+        assert rc == 0
+
+    def bind_kv_cache(self, kv_cache: PagedKvCache) -> None:
+        """Bind a `PagedKvCache` and all layer weight descriptors onto the C++ Layer Engine."""
+        tc = self.text_cfg
+        for li in range(tc.num_hidden_layers):
+            ld = KrtLayerDescC()
+            for pi in range(8):
+                ld.projs[pi] = self.layer_projs[li][pi].to_c_desc()
+            nm = self.layer_norms[li]
+            ld.input_ln_w = nm["input_layernorm"].data_ptr()
+            ld.post_attn_ln_w = nm["post_attention_layernorm"].data_ptr()
+            ld.pre_ffn_ln_w = nm["pre_feedforward_layernorm"].data_ptr()
+            ld.post_ffn_ln_w = nm["post_feedforward_layernorm"].data_ptr()
+            ld.kv = kv_cache.make_layer_desc(li)
+            rope_t = tc.layer_rope_theta[li]
+            ld.rope_theta = float(rope_t) if rope_t else 0.0
+            ld.sliding_window = self.sliding_window if tc.layer_types[li] == "sliding_attention" else 0
+            ld.has_attn_gate = 1
+            ld.has_qk_norm = 1
+            rc = self.lib.krt_engine_set_layer(self._engine_handle, li, ctypes.byref(ld))
+            assert rc == 0, f"krt_engine_set_layer({li}) failed rc={rc}"
+
+        # Pin active scratch / first KV layer in Persisting L2 when supported
+        if self.profile["max_persisting_l2"] > 0:
+            stream = torch.cuda.current_stream(self.dev).cuda_stream
+            configure_persisting_l2(
+                stream, kv_cache.k_pools[0].data_ptr(),
+                min(kv_cache.vram_bytes(), self.profile["max_persisting_l2"]), 1.0,
+            )
+
+    def create_kv_cache(self, max_seq: int) -> PagedKvCache:
+        return PagedKvCache(
+            n_layers=self.text_cfg.num_hidden_layers,
+            n_kv_heads=self.text_cfg.num_key_value_heads,
+            max_seq=max_seq,
+            head_dim=self.text_cfg.head_dim,
+            dev=self.dev,
+            kv_dtype=self.kv_dtype,
+            enable_sparse_meta=(self.sparse_kv_topk_pages > 0),
+        )
+
+    def fetch_embed_async(self, token_ids: list[int] | torch.Tensor, dst: torch.Tensor) -> None:
+        if isinstance(token_ids, int):
+            if self.embed_on_gpu:
+                dst.copy_(self.embed_w[token_ids].view_as(dst))
+            else:
+                dst.copy_(self.embed_w[token_ids].view_as(dst), non_blocking=True)
+        else:
+            ids_t = token_ids if isinstance(token_ids, torch.Tensor) else torch.tensor(token_ids, dtype=torch.long)
+            if self.embed_on_gpu:
+                dst.copy_(F.embedding(ids_t.to(self.dev), self.embed_w).view_as(dst))
+            else:
+                dst.copy_(F.embedding(ids_t, self.embed_w).view_as(dst), non_blocking=True)
+
+    @torch.no_grad()
+    def prefill_chunk(
+        self, chunk_ids: list[int], start_pos: int, kv_cache: PagedKvCache, out_logits: torch.Tensor
+    ) -> torch.Tensor:
+        m = len(chunk_ids)
+        emb = torch.empty((m, self.text_cfg.hidden_size), device=self.dev, dtype=torch.bfloat16)
+        self.fetch_embed_async(chunk_ids, emb)
+        pos_ids = torch.arange(start_pos, start_pos + m, device=self.dev, dtype=torch.int32)
+        stream = torch.cuda.current_stream(self.dev).cuda_stream
+        self.lib.krt_engine_forward_batch(
+            self._engine_handle, emb.data_ptr(), m,
+            kv_cache.block_table.data_ptr(), pos_ids.data_ptr(), 0, 0,
+            start_pos, start_pos, out_logits.data_ptr(), 1, stream,
+        )
+        kv_cache.seen_len = start_pos + m
+        return out_logits
+
+    @torch.no_grad()
+    def verify_spec_chain(
+        self,
+        cur_tok: int,
+        draft_ids: list[int],
+        cur_pos: int,
+        kv_cache: PagedKvCache,
+        out_logits_m: torch.Tensor,
+    ) -> torch.Tensor:
+        toks = [cur_tok] + list(draft_ids)
+        m = len(toks)
+        emb = torch.empty((m, self.text_cfg.hidden_size), device=self.dev, dtype=torch.bfloat16)
+        self.fetch_embed_async(toks, emb)
+        pos_ids = torch.arange(cur_pos, cur_pos + m, device=self.dev, dtype=torch.int32)
+        tree_mask = build_chain_tree_mask(m, self.dev)
+        stream = torch.cuda.current_stream(self.dev).cuda_stream
+        self.lib.krt_engine_forward_batch(
+            self._engine_handle, emb.data_ptr(), m,
+            kv_cache.block_table.data_ptr(), pos_ids.data_ptr(), 0, tree_mask.data_ptr(),
+            cur_pos, cur_pos, out_logits_m.data_ptr(), 0, stream,
+        )
+        return out_logits_m[:m]
+
+    @torch.no_grad()
+    def generate_greedy(
+        self,
+        prompt_ids: list[int],
+        max_new_tokens: int = 128,
+        max_seq: int = 4096,
+        drafter: SpecDrafter | None = None,
+        max_draft: int = 5,
+    ) -> tuple[list[int], dict[str, Any]]:
+        """Single-GPU Pure C++/CUDA prefill + CUDA-Graph M=1 (or Speculative R2) greedy generation."""
+        t_start = time.perf_counter()
+        kv_cache = self.create_kv_cache(max_seq=max_seq)
+        self.bind_kv_cache(kv_cache)
+
         t_pf0 = time.perf_counter()
         n_prompt = len(prompt_ids)
-        ids_t = torch.tensor([prompt_ids], dtype=torch.long)
-        emb = F.embedding(ids_t, self.embed_w_cpu).to(self.dev, torch.bfloat16)
-        h = self.embed_norm(emb)
-        pos_ids = torch.arange(n_prompt, device=self.dev, dtype=torch.long).unsqueeze(0)
-        pos_emb = self.rotary_emb(h, pos_ids)
-        cache.mode = "prefill"
-        cache.prefill_len = n_prompt
-        mk = {"config": self.text_cfg, "inputs_embeds": h, "attention_mask": None, "cache_position": pos_ids[0], "past_key_values": None}
-        masks = {"full_attention": create_causal_mask(**mk), "sliding_attention": create_sliding_window_causal_mask(**mk)}
-        for li, ly in enumerate(self.layers):
-            pe = pos_emb if self.text_cfg.layer_rope_theta[li] else None
-            h = ly(h, position_embeddings=pe, attention_mask=masks[self.text_cfg.layer_types[li]], position_ids=pos_ids, past_key_values=cache)
-        logits = self.lm_head(self.final_norm(h[:, -1:, :]))[0, 0]
+        out_logits = torch.empty((self.text_cfg.vocab_size,), device=self.dev, dtype=torch.float32)
+        pos = 0
+        while pos < n_prompt:
+            end = min(pos + self.max_prefill_chunk, n_prompt)
+            self.prefill_chunk(prompt_ids[pos:end], pos, kv_cache, out_logits)
+            pos = end
         torch.cuda.synchronize(self.dev)
         dt_pf = time.perf_counter() - t_pf0
 
-        next_tok = int(logits.argmax().item())
+        next_tok = int(out_logits.argmax().item())
         gen = [next_tok]
+        full_ctx = list(prompt_ids) + [next_tok]
 
-        emb_buf = torch.zeros((1, 1, self.text_cfg.hidden_size), device=self.dev, dtype=torch.bfloat16)
-        mask_full = torch.full((1, 1, 1, max_seq), float("-inf"), device=self.dev, dtype=torch.bfloat16)
-        mask_sl = torch.full((1, 1, 1, max_seq), float("-inf"), device=self.dev, dtype=torch.bfloat16)
-        mask_full[:, :, :, :n_prompt] = 0.0
-        sl0 = max(0, n_prompt - self.sliding_window)
-        mask_sl[:, :, :, sl0:n_prompt] = 0.0
-        pos_dec = torch.zeros((1, 1), device=self.dev, dtype=torch.long)
-        out_tok_gpu = torch.zeros((1,), device=self.dev, dtype=torch.long)
+        emb_buf = torch.zeros((1, self.text_cfg.hidden_size), device=self.dev, dtype=torch.bfloat16)
+        out_tok_gpu = torch.zeros((1,), device=self.dev, dtype=torch.int32)
+        spec_logits = torch.empty((max_draft + 1, self.text_cfg.vocab_size), device=self.dev, dtype=torch.float32) if drafter is not None else None
 
-        def _dec_step():
-            hd = self.embed_norm(emb_buf)
-            pe_d = self.rotary_emb(hd, pos_dec)
-            md = {"full_attention": mask_full, "sliding_attention": mask_sl}
-            for li, ly in enumerate(self.layers):
-                pe = pe_d if self.text_cfg.layer_rope_theta[li] else None
-                hd = ly(hd, position_embeddings=pe, attention_mask=md[self.text_cfg.layer_types[li]], position_ids=pos_dec, past_key_values=cache)
-            lg = self.lm_head(self.final_norm(hd))[0, 0]
-            out_tok_gpu.copy_(lg.argmax().unsqueeze(0))
+        def _dec_step_c():
+            st = torch.cuda.current_stream(self.dev).cuda_stream
+            self.lib.krt_engine_decode_step(
+                self._engine_handle, emb_buf.data_ptr(),
+                kv_cache.block_table.data_ptr(), kv_cache.pos_gpu.data_ptr(), kv_cache.cur_len_gpu.data_ptr(),
+                out_logits.data_ptr(), out_tok_gpu.data_ptr(), st,
+            )
 
-        cache.mode = "decode"
         graph = None
         if self.use_cuda_graph:
-            cache.write_pos_gpu.fill_(n_prompt)
-            pos_dec.fill_(n_prompt)
-            mask_full[:, :, :, n_prompt] = 0.0
-            mask_sl[:, :, :, n_prompt] = 0.0
-            emb_buf.copy_(self.embed_w_cpu[next_tok].view(1, 1, -1))
+            kv_cache.pos_gpu.fill_(n_prompt)
+            kv_cache.cur_len_gpu.fill_(n_prompt + 1)
+            self.fetch_embed_async(next_tok, emb_buf)
             s = torch.cuda.Stream(device=self.dev)
             s.wait_stream(torch.cuda.current_stream(self.dev))
             with torch.cuda.stream(s):
-                _dec_step()
-                _dec_step()
+                _dec_step_c()
+                _dec_step_c()
             torch.cuda.current_stream(self.dev).wait_stream(s)
             torch.cuda.synchronize(self.dev)
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
-                _dec_step()
+                _dec_step_c()
             torch.cuda.synchronize(self.dev)
 
         t_dec0 = time.perf_counter()
         cur_pos = n_prompt
-        for _ in range(1, max_new_tokens):
+        spec_steps = 0
+        spec_accepted = 0
+        while len(gen) < max_new_tokens:
             if next_tok in self.eos_ids or cur_pos >= max_seq - 1:
                 break
-            emb_buf.copy_(self.embed_w_cpu[next_tok].view(1, 1, -1), non_blocking=True)
-            cache.write_pos_gpu.fill_(cur_pos)
-            pos_dec.fill_(cur_pos)
-            mask_full[:, :, :, cur_pos] = 0.0
-            mask_sl[:, :, :, cur_pos] = 0.0
-            if cur_pos >= self.sliding_window:
-                mask_sl[:, :, :, cur_pos - self.sliding_window] = float("-inf")
-            if graph is not None:
-                graph.replay()
+            draft = drafter.propose(full_ctx, max_draft=min(max_draft, max_seq - cur_pos - 2, max_new_tokens - len(gen))) if drafter is not None else []
+            if draft and spec_logits is not None:
+                lg_m = self.verify_spec_chain(next_tok, draft, cur_pos, kv_cache, spec_logits)
+                new_toks, n_acc = verify_draft_chain_greedy(lg_m, draft)
+                spec_steps += 1
+                spec_accepted += n_acc
+                for t in new_toks:
+                    gen.append(t)
+                    full_ctx.append(t)
+                    cur_pos += 1
+                    next_tok = t
+                    if t in self.eos_ids or len(gen) >= max_new_tokens or cur_pos >= max_seq - 1:
+                        break
             else:
-                _dec_step()
-            next_tok = int(out_tok_gpu.item())
-            gen.append(next_tok)
-            cur_pos += 1
+                self.fetch_embed_async(next_tok, emb_buf)
+                kv_cache.set_pos_len_async(cur_pos, cur_pos + 1)
+                if graph is not None:
+                    graph.replay()
+                else:
+                    _dec_step_c()
+                next_tok = int(out_tok_gpu.item())
+                gen.append(next_tok)
+                full_ctx.append(next_tok)
+                cur_pos += 1
+
         torch.cuda.synchronize(self.dev)
         dt_dec = time.perf_counter() - t_dec0
         return gen, {
             "prompt_tokens": n_prompt,
             "gen_tokens": len(gen),
-            "prefill_tok_s": n_prompt / max(dt_pf, 1e-6),
-            "decode_tok_s": max(len(gen) - 1, 1) / max(dt_dec, 1e-6),
-            "total_s": time.perf_counter() - t_start,
+            "prefill_s": round(dt_pf, 4),
+            "prefill_tok_s": round(n_prompt / max(dt_pf, 1e-6), 1),
+            "decode_s": round(dt_dec, 4),
+            "decode_tok_s": round(max(len(gen) - 1, 1) / max(dt_dec, 1e-6), 2),
+            "total_s": round(time.perf_counter() - t_start, 4),
+            "kv_dtype": self.kv_dtype,
+            "kv_vram_mb": round(kv_cache.vram_bytes() / (1024**2), 1),
+            "spec_steps": spec_steps,
+            "spec_accepted": spec_accepted,
         }
+
+    def close(self) -> None:
+        if self._engine_handle is not None:
+            self.lib.krt_engine_destroy(self._engine_handle)
+            self._engine_handle = None
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+# Backward-compatible v1 class alias
+PclqRuntime = KumikoRuntime

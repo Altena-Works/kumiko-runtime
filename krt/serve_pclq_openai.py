@@ -1,11 +1,14 @@
 """
-Kumiko Runtime (krt) v1 — Single-GPU OpenAI-Compatible Chat Completions Server
+Kumiko Runtime (krt) v2 — Single-GPU OpenAI-Compatible Chat Completions Server
 ==============================================================================
 Features:
-  - Dedicated PCLQ-RT v1 inference backend with full-layer CUDA Graph decode replay.
+  - Pure C++/CUDA Layer Engine with CUDA Graph M=1 decode + Option 1 Full O(T) Paged KV
+    (`fp8` / `int8` / `q4` / `bf16`, zero dense attention mask, optional sparse page pruning).
+  - Quantized Q4_0 Group-64 or INT8 LM-Head (`0.68 GiB` vs `1.25 GiB`).
+  - Built-in Zero-VRAM N-gram / Prompt-Lookup Speculative Decoding (`--speculative ngram`).
   - Native Muse-Glimmer `chat_template.jinja` tool calling (`<atem:function_calls>`) ->
     OpenAI `tool_calls` + `reasoning_content` (`to=self`).
-  - Incremental chunked prefill (`chunk=512`) + Prefix KV-Cache reuse (`max_seq=24576`).
+  - Incremental chunked prefill (`chunk=512`) + Prefix KV-Cache reuse (`max_seq=32768`).
   - `--selftest` runs 100% CPU-only (`CUDA_VISIBLE_DEVICES="-1"`) without external model files.
 """
 from __future__ import annotations
@@ -26,8 +29,6 @@ if "--selftest" in sys.argv:
     os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
 
 import torch
-import torch.nn.functional as F
-from transformers.masking_utils import create_causal_mask, create_sliding_window_causal_mask
 
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
@@ -122,7 +123,11 @@ def parse_muse_agent_output(gen_ids: list[int], tok, tools: list[dict[str, Any]]
         fname = fn.get("name")
         props = (fn.get("parameters") or {}).get("properties") or {}
         if fname:
-            schema_types[fname] = {k: str(v.get("type")) for k, v in props.items() if isinstance(v, dict) and isinstance(v.get("type"), str)}
+            schema_types[fname] = {
+                k: str(v.get("type"))
+                for k, v in props.items()
+                if isinstance(v, dict) and isinstance(v.get("type"), str)
+            }
 
     segments: list[list[int]] = []
     cur: list[int] = []
@@ -177,130 +182,105 @@ def parse_muse_agent_output(gen_ids: list[int], tok, tools: list[dict[str, Any]]
     }
 
 
-class IncrementalPclqCache:
-    """CUDA-Graph-safe incremental BF16 KV cache supporting chunked prefill & single-token decode."""
-
-    def __init__(self, n_layers: int, n_kv_heads: int, max_seq: int, head_dim: int, dev: torch.device):
-        self.n_layers = n_layers
-        self.max_seq = max_seq
-        self.k_caches = [torch.zeros((1, n_kv_heads, max_seq, head_dim), device=dev, dtype=torch.bfloat16) for _ in range(n_layers)]
-        self.v_caches = [torch.zeros((1, n_kv_heads, max_seq, head_dim), device=dev, dtype=torch.bfloat16) for _ in range(n_layers)]
-        self.mode = "prefill"
-        self.start_pos = 0
-        self.seen_len = 0
-        self.write_pos_gpu = torch.zeros((1,), device=dev, dtype=torch.long)
-
-    def get_seq_length(self, layer_idx: int = 0) -> int:
-        return self.seen_len
-
-    def update(self, key_states: torch.Tensor, value_states: torch.Tensor, layer_idx: int, cache_kwargs=None):
-        kc = self.k_caches[layer_idx]
-        vc = self.v_caches[layer_idx]
-        if self.mode == "prefill":
-            t = key_states.shape[2]
-            end = self.start_pos + t
-            kc[:, :, self.start_pos : end, :].copy_(key_states)
-            vc[:, :, self.start_pos : end, :].copy_(value_states)
-            return kc[:, :, :end, :], vc[:, :, :end, :]
-        kc.index_copy_(2, self.write_pos_gpu, key_states)
-        vc.index_copy_(2, self.write_pos_gpu, value_states)
-        return kc, vc
-
-
 class PclqOpenAIEngine:
-    """Single-GPU Kumiko Runtime (krt) v1 OpenAI Chat Completions Server Backend."""
+    """Single-GPU Kumiko Runtime (krt) v2 OpenAI Chat Completions Server Backend."""
 
     def __init__(
         self,
         model_dir: Path,
         base_dir: Path,
         model_id: str,
-        max_seq: int = 24576,
+        max_seq: int = 32768,
         prefill_chunk: int = 512,
         default_reasoning_effort: str = "medium",
         device: str = "cuda:0",
         tables_dir: Path | str | None = None,
+        kv_dtype: str = "fp8",
+        lm_head_dtype: str = "q4",
+        lut_backend: str = "auto",
+        speculative: str = "none",
+        spec_max_draft: int = 5,
+        sparse_kv_topk_pages: int = 0,
     ):
         try:
-            from .pclq_runtime import PclqRuntime
+            from .krt_speculative import NgramPromptDrafter, verify_draft_chain_sampled
+            from .pclq_runtime import KumikoRuntime
         except ImportError:
-            from pclq_runtime import PclqRuntime
+            from krt_speculative import NgramPromptDrafter, verify_draft_chain_sampled
+            from pclq_runtime import KumikoRuntime
 
+        self._verify_sampled = verify_draft_chain_sampled
         self.dev = torch.device(device)
         self.model_id = model_id
         self.max_seq = int(max_seq)
         self.prefill_chunk = int(prefill_chunk)
         self.default_reasoning_effort = default_reasoning_effort
+        self.spec_max_draft = int(spec_max_draft)
+        self.drafter = NgramPromptDrafter() if speculative == "ngram" else None
         self.lock = threading.Lock()
 
-        self.rt = PclqRuntime(
+        self.rt = KumikoRuntime(
             model_dir=model_dir,
             base_bf16_dir=base_dir,
             dev=self.dev,
             use_cuda_graph=True,
             tables_dir=tables_dir,
+            kv_dtype=kv_dtype,
+            lm_head_dtype=lm_head_dtype,
+            lut_backend=lut_backend,
+            sparse_kv_topk_pages=sparse_kv_topk_pages,
+            max_prefill_chunk=prefill_chunk,
         )
         self.tok = self.rt.tok
         self.text_cfg = self.rt.text_cfg
-        self.sliding_window = int(self.text_cfg.sliding_window)
+        self.kv_cache = self.rt.create_kv_cache(max_seq=self.max_seq)
+        self.rt.bind_kv_cache(self.kv_cache)
 
-        self.cache = IncrementalPclqCache(
-            self.text_cfg.num_hidden_layers, self.text_cfg.num_key_value_heads,
-            self.max_seq, self.text_cfg.head_dim, self.dev,
-        )
-        self.emb_buf = torch.zeros((1, 1, self.text_cfg.hidden_size), device=self.dev, dtype=torch.bfloat16)
-        self.mask_full = torch.full((1, 1, 1, self.max_seq), float("-inf"), device=self.dev, dtype=torch.bfloat16)
-        self.mask_sliding = torch.full((1, 1, 1, self.max_seq), float("-inf"), device=self.dev, dtype=torch.bfloat16)
-        self.pos_ids_dec = torch.zeros((1, 1), device=self.dev, dtype=torch.long)
+        self.emb_buf = torch.zeros((1, self.text_cfg.hidden_size), device=self.dev, dtype=torch.bfloat16)
         self.out_logits = torch.zeros((self.text_cfg.vocab_size,), device=self.dev, dtype=torch.float32)
+        self.out_tok_gpu = torch.zeros((1,), device=self.dev, dtype=torch.int32)
+        self.spec_logits = (
+            torch.empty((self.spec_max_draft + 1, self.text_cfg.vocab_size), device=self.dev, dtype=torch.float32)
+            if self.drafter is not None
+            else None
+        )
         self.cached_ids: list[int] = []
 
-        self.cache.mode = "decode"
-        self.cache.write_pos_gpu.fill_(0)
-        self.mask_full[:, :, :, 0] = 0.0
-        self.mask_sliding[:, :, :, 0] = 0.0
+        # Warmup & capture pure C++/CUDA M=1 decode graph (zero dense mask, zero PyTorch ops!)
+        self.kv_cache.pos_gpu.fill_(0)
+        self.kv_cache.cur_len_gpu.fill_(1)
         s = torch.cuda.Stream(device=self.dev)
         s.wait_stream(torch.cuda.current_stream(self.dev))
         with torch.cuda.stream(s):
-            _ = self._decode_step_logits()
-            _ = self._decode_step_logits()
+            self._decode_step_c()
+            self._decode_step_c()
         torch.cuda.current_stream(self.dev).wait_stream(s)
         torch.cuda.synchronize(self.dev)
         self.graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(self.graph):
-            self.out_logits.copy_(self._decode_step_logits())
+            self._decode_step_c()
         torch.cuda.synchronize(self.dev)
 
         alloc_gb = torch.cuda.memory_allocated(self.dev) / (1024**3)
-        print(f"[krt READY] model={model_id} max_seq={self.max_seq} VRAM={alloc_gb:.2f} GB (graph=ON)", flush=True)
+        print(
+            f"[krt v2 READY] model={model_id} max_seq={self.max_seq} kv={kv_dtype} "
+            f"({self.kv_cache.vram_bytes()/(1024**2):.0f} MiB) lm={lm_head_dtype} "
+            f"spec={speculative} VRAM={alloc_gb:.2f} GB (C++ graph=ON)",
+            flush=True,
+        )
 
-    @torch.no_grad()
-    def _decode_step_logits(self) -> torch.Tensor:
-        h = self.rt.embed_norm(self.emb_buf)
-        pos_emb = self.rt.rotary_emb(h, self.pos_ids_dec)
-        masks = {"full_attention": self.mask_full, "sliding_attention": self.mask_sliding}
-        for li, ly in enumerate(self.rt.layers):
-            pe = pos_emb if self.text_cfg.layer_rope_theta[li] else None
-            h = ly(h, position_embeddings=pe, attention_mask=masks[self.text_cfg.layer_types[li]], position_ids=self.pos_ids_dec, past_key_values=self.cache)
-        return self.rt.lm_head(self.rt.final_norm(h))[0, 0, :]
-
-    @torch.no_grad()
-    def _prefill_chunk(self, chunk_ids: list[int], start_pos: int) -> torch.Tensor:
-        t = len(chunk_ids)
-        ids_t = torch.tensor([chunk_ids], dtype=torch.long)
-        h = self.rt.embed_norm(F.embedding(ids_t, self.rt.embed_w_cpu).to(self.dev, torch.bfloat16))
-        pos_ids = torch.arange(start_pos, start_pos + t, device=self.dev, dtype=torch.long).unsqueeze(0)
-        pos_emb = self.rt.rotary_emb(h, pos_ids)
-        self.cache.mode = "prefill"
-        self.cache.start_pos = start_pos
-        self.cache.seen_len = start_pos
-        mk = {"config": self.text_cfg, "inputs_embeds": h, "attention_mask": None, "cache_position": pos_ids[0], "past_key_values": self.cache}
-        masks = {"full_attention": create_causal_mask(**mk), "sliding_attention": create_sliding_window_causal_mask(**mk)}
-        for li, ly in enumerate(self.rt.layers):
-            pe = pos_emb if self.text_cfg.layer_rope_theta[li] else None
-            h = ly(h, position_embeddings=pe, attention_mask=masks[self.text_cfg.layer_types[li]], position_ids=pos_ids, past_key_values=self.cache)
-        self.cache.seen_len = start_pos + t
-        return self.rt.lm_head(self.rt.final_norm(h[:, -1:, :]))[0, 0, :]
+    def _decode_step_c(self) -> None:
+        st = torch.cuda.current_stream(self.dev).cuda_stream
+        self.rt.lib.krt_engine_decode_step(
+            self.rt._engine_handle,
+            self.emb_buf.data_ptr(),
+            self.kv_cache.block_table.data_ptr(),
+            self.kv_cache.pos_gpu.data_ptr(),
+            self.kv_cache.cur_len_gpu.data_ptr(),
+            self.out_logits.data_ptr(),
+            self.out_tok_gpu.data_ptr(),
+            st,
+        )
 
     def _sample(self, logits: torch.Tensor, temperature: float, top_p: float) -> int:
         if temperature <= 1e-5:
@@ -331,7 +311,10 @@ class PclqOpenAIEngine:
             if n_prompt >= self.max_seq - 4:
                 raise ContextLengthExceededError(f"Prompt length {n_prompt} exceeds max_seq={self.max_seq}")
 
-            max_tokens = min(int(req.get("max_tokens") or req.get("max_completion_tokens") or 1024), self.max_seq - n_prompt - 1)
+            max_tokens = min(
+                int(req.get("max_tokens") or req.get("max_completion_tokens") or 1024),
+                self.max_seq - n_prompt - 1,
+            )
             temperature = float(req.get("temperature", 0.0))
             top_p = float(req.get("top_p", 0.95))
 
@@ -341,40 +324,53 @@ class PclqOpenAIEngine:
                 lcp += 1
 
             t_pf0 = time.perf_counter()
-            logits = None
             pos = lcp
             while pos < n_prompt:
                 end = min(pos + self.prefill_chunk, n_prompt)
-                logits = self._prefill_chunk(prompt_ids[pos:end], pos)
+                self.rt.prefill_chunk(prompt_ids[pos:end], pos, self.kv_cache, self.out_logits)
                 pos = end
             torch.cuda.synchronize(self.dev)
             dt_pf = time.perf_counter() - t_pf0
 
-            self.mask_full.fill_(float("-inf"))
-            self.mask_sliding.fill_(float("-inf"))
-            self.mask_full[:, :, :, :n_prompt] = 0.0
-            self.mask_sliding[:, :, :, max(0, n_prompt - self.sliding_window) : n_prompt] = 0.0
-            self.cache.mode = "decode"
-
-            next_tok = self._sample(logits, temperature, top_p)
+            next_tok = self._sample(self.out_logits, temperature, top_p)
             gen_ids = [next_tok]
+            full_ctx = list(prompt_ids) + [next_tok]
             cur_pos = n_prompt
+            spec_steps = 0
+            spec_accepted = 0
             t_dec0 = time.perf_counter()
 
-            for _ in range(1, max_tokens):
+            while len(gen_ids) < max_tokens:
                 if next_tok in self.rt.eos_ids or cur_pos >= self.max_seq - 1:
                     break
-                self.emb_buf.copy_(self.rt.embed_w_cpu[next_tok].view(1, 1, -1), non_blocking=True)
-                self.cache.write_pos_gpu.fill_(cur_pos)
-                self.pos_ids_dec.fill_(cur_pos)
-                self.mask_full[:, :, :, cur_pos] = 0.0
-                self.mask_sliding[:, :, :, cur_pos] = 0.0
-                if cur_pos >= self.sliding_window:
-                    self.mask_sliding[:, :, :, cur_pos - self.sliding_window] = float("-inf")
-                self.graph.replay()
-                next_tok = self._sample(self.out_logits, temperature, top_p)
-                gen_ids.append(next_tok)
-                cur_pos += 1
+                draft = (
+                    self.drafter.propose(full_ctx, max_draft=min(self.spec_max_draft, self.max_seq - cur_pos - 2, max_tokens - len(gen_ids)))
+                    if self.drafter is not None
+                    else []
+                )
+                if draft and self.spec_logits is not None:
+                    lg_m = self.rt.verify_spec_chain(next_tok, draft, cur_pos, self.kv_cache, self.spec_logits)
+                    new_toks, n_acc = self._verify_sampled(lg_m, draft, temperature, top_p)
+                    spec_steps += 1
+                    spec_accepted += n_acc
+                    for t in new_toks:
+                        gen_ids.append(t)
+                        full_ctx.append(t)
+                        cur_pos += 1
+                        next_tok = t
+                        if t in self.rt.eos_ids or len(gen_ids) >= max_tokens or cur_pos >= self.max_seq - 1:
+                            break
+                else:
+                    self.rt.fetch_embed_async(next_tok, self.emb_buf)
+                    self.kv_cache.set_pos_len_async(cur_pos, cur_pos + 1)
+                    self.graph.replay()
+                    if temperature <= 1e-5:
+                        next_tok = int(self.out_tok_gpu.item())
+                    else:
+                        next_tok = self._sample(self.out_logits, temperature, top_p)
+                    gen_ids.append(next_tok)
+                    full_ctx.append(next_tok)
+                    cur_pos += 1
 
             torch.cuda.synchronize(self.dev)
             dt_dec = time.perf_counter() - t_dec0
@@ -401,6 +397,8 @@ class PclqOpenAIEngine:
                     "prefix_cached_tokens": lcp,
                     "prefill_tok_s": round((n_prompt - lcp) / max(dt_pf, 1e-6), 1),
                     "decode_tok_s": round(max(len(gen_ids) - 1, 1) / max(dt_dec, 1e-6), 2),
+                    "spec_steps": spec_steps,
+                    "spec_accepted": spec_accepted,
                     "latency_s": round(time.perf_counter() - t0, 3),
                 },
             }
@@ -449,6 +447,13 @@ class _StandaloneSelftestTokenizer:
 
 
 def run_cpu_selftest(base_dir: Path | None = None) -> None:
+    try:
+        from .krt_speculative import NgramPromptDrafter, build_chain_tree_mask, verify_draft_chain_greedy
+        from .pclq_rt_format import MODE_A_G2, build_multisym_g2_lut, build_reg_lut32_from_fast_w
+    except ImportError:
+        from krt_speculative import NgramPromptDrafter, build_chain_tree_mask, verify_draft_chain_greedy
+        from pclq_rt_format import MODE_A_G2, build_multisym_g2_lut, build_reg_lut32_from_fast_w
+
     if base_dir is not None:
         from transformers import AutoTokenizer
         tok = AutoTokenizer.from_pretrained(str(base_dir), trust_remote_code=False)
@@ -460,15 +465,47 @@ def run_cpu_selftest(base_dir: Path | None = None) -> None:
         '</atem:invoke></atem:function_calls><|eot|>'
     )
     ids = tok.encode(sample, add_special_tokens=False)
-    parsed = parse_muse_agent_output(ids, tok, tools=[{"function": {"name": "bash", "parameters": {"properties": {"cmd": {"type": "string"}}}}}])
+    parsed = parse_muse_agent_output(
+        ids, tok, tools=[{"function": {"name": "bash", "parameters": {"properties": {"cmd": {"type": "string"}}}}}],
+    )
     assert parsed["reasoning_content"] == "Thinking step.", parsed
     assert len(parsed["tool_calls"]) == 1 and parsed["tool_calls"][0]["function"]["name"] == "bash", parsed
     assert json.loads(parsed["tool_calls"][0]["function"]["arguments"]) == {"cmd": "ls -la"}, parsed
-    print("[krt CPU SELFTEST PASS]", flush=True)
+
+    # Verify v2 speculative drafter & exact lossless verifier
+    drafter = NgramPromptDrafter(min_n=2, max_n=4)
+    ctx = [10, 20, 30, 40, 50, 60, 10, 20, 30]
+    prop = drafter.propose(ctx, max_draft=3)
+    assert prop == [40, 50, 60], f"Expected [40,50,60], got {prop}"
+    mask = build_chain_tree_mask(4)
+    assert mask.tolist() == [1, 3, 7, 15], mask
+    logits = torch.zeros((4, 100))
+    logits[0, 40] = 5.0
+    logits[1, 50] = 5.0
+    logits[2, 99] = 5.0
+    logits[3, 77] = 5.0
+    out_toks, n_acc = verify_draft_chain_greedy(logits, [40, 50, 60])
+    assert out_toks == [40, 50, 99] and n_acc == 2, (out_toks, n_acc)
+
+    # Verify v2 Reg-L0 & Multi-Symbol 2-Pair LUT derivation
+    import numpy as np
+    fast_w = np.zeros(1024, dtype=np.uint32)
+    # 2-bit symbol '00' -> pair (0x01, 0x09); 2-bit '01' -> (0xF9, 0x01); 1-bit '1' -> (0x01, 0x01)
+    fast_w[0:256] = 2 | (0x01 << 8) | (0x09 << 16)
+    fast_w[256:512] = 2 | (0xF9 << 8) | (0x01 << 16)
+    fast_w[512:1024] = 1 | (0x01 << 8) | (0x01 << 16)
+    reg32 = build_reg_lut32_from_fast_w(fast_w, MODE_A_G2)
+    assert int(reg32[0]) == int(fast_w[0]) and int(reg32[16]) == int(fast_w[512])
+    fw2_val, fw2_len = build_multisym_g2_lut(fast_w, b_raw=0)
+    # Prefix '00' + '01' (bits 0001xxxxxx -> p10 in [64..127]): total len=4, val=(0x0901) | (0x01F9 << 16)
+    assert int(fw2_len[64]) == 4
+    assert int(fw2_val[64]) == (0x0901 | (0x01F9 << 16))
+
+    print("[krt v2 CPU SELFTEST PASS]", flush=True)
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Kumiko Runtime (krt) v1 Single-GPU OpenAI Server")
+    ap = argparse.ArgumentParser(description="Kumiko Runtime (krt) v2 Single-GPU OpenAI Server")
     ap.add_argument("--selftest", action="store_true")
     ap.add_argument("--model-dir", type=Path, default=Path(os.environ["PCLQ_MODEL_DIR"]) if "PCLQ_MODEL_DIR" in os.environ else None)
     ap.add_argument("--base-dir", type=Path, default=Path(os.environ["PCLQ_BASE_DIR"]) if "PCLQ_BASE_DIR" in os.environ else None)
@@ -477,8 +514,14 @@ def main() -> None:
     ap.add_argument("--model-id", type=str, default="pclq-model")
     ap.add_argument("--host", type=str, default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8000)
-    ap.add_argument("--max-seq", type=int, default=24576)
+    ap.add_argument("--max-seq", type=int, default=32768)
     ap.add_argument("--prefill-chunk", type=int, default=512)
+    ap.add_argument("--kv-dtype", type=str, default="fp8", choices=["bf16", "fp8", "int8", "q4"])
+    ap.add_argument("--lm-head-dtype", type=str, default="q4", choices=["q4", "int8"])
+    ap.add_argument("--lut-backend", type=str, default="auto", choices=["auto", "smem", "regl0", "l1tex", "dual", "4w_smem", "4w_l1tex", "4w_dual"])
+    ap.add_argument("--speculative", type=str, default="none", choices=["none", "ngram"])
+    ap.add_argument("--spec-max-draft", type=int, default=5)
+    ap.add_argument("--sparse-kv-topk", type=int, default=0, help="Option 1 sparse KV page top-K (0=full dense O(T))")
     args = ap.parse_args()
     if args.selftest:
         run_cpu_selftest(args.base_dir)
@@ -490,10 +533,16 @@ def main() -> None:
         args.model_dir,
         args.base_dir,
         args.model_id,
-        args.max_seq,
-        args.prefill_chunk,
+        max_seq=args.max_seq,
+        prefill_chunk=args.prefill_chunk,
         device=args.device,
         tables_dir=args.tables_dir,
+        kv_dtype=args.kv_dtype,
+        lm_head_dtype=args.lm_head_dtype,
+        lut_backend=args.lut_backend,
+        speculative=args.speculative,
+        spec_max_draft=args.spec_max_draft,
+        sparse_kv_topk_pages=args.sparse_kv_topk,
     )
 
     class Handler(BaseHTTPRequestHandler):
@@ -512,7 +561,15 @@ def main() -> None:
             if self.path == "/v1/models":
                 self._send(200, {"object": "list", "data": [{"id": engine.model_id, "object": "model"}]})
             else:
-                self._send(200, {"status": "ok", "engine": "kumiko-runtime-v1", "model": engine.model_id})
+                self._send(200, {
+                    "status": "ok",
+                    "engine": "kumiko-runtime-v2",
+                    "model": engine.model_id,
+                    "gpu": engine.rt.profile["gpu_name"],
+                    "cc": engine.rt.profile["cc"],
+                    "kv_dtype": engine.rt.kv_dtype,
+                    "lm_head_dtype": engine.rt.lm_head_dtype,
+                })
 
         def do_POST(self):
             ln = int(self.headers.get("Content-Length", "0"))
@@ -525,7 +582,7 @@ def main() -> None:
                 self._send(500, {"error": {"message": str(e), "type": "server_error"}})
 
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
-    print(f"[krt] Listening on http://{args.host}:{args.port}/v1/chat/completions", flush=True)
+    print(f"[krt v2] Listening on http://{args.host}:{args.port}/v1/chat/completions", flush=True)
     srv.serve_forever()
 
 

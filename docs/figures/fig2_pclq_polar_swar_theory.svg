@@ -1,0 +1,222 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="620" viewBox="0 0 1600 620">
+<defs>
+<marker id="arrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#4D5560"/></marker>
+<marker id="arrow-ink" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#1A1A1A"/></marker>
+<marker id="arrow-teal" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#2B8A6E"/></marker>
+<marker id="arrow-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#3B73B9"/></marker>
+<marker id="arrow-orange" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#D97736"/></marker>
+<marker id="arrow-violet" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#725AC1"/></marker>
+<pattern id="hatch-warn" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="8" height="8" fill="#FBF0EE"/><line x1="0" y1="0" x2="0" y2="8" stroke="#B84A39" stroke-width="1.3" stroke-opacity="0.45"/></pattern>
+<pattern id="hatch-muted" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="7" height="7" fill="#F6F7F9"/><line x1="0" y1="0" x2="0" y2="7" stroke="#AEB7C2" stroke-width="1.0" stroke-opacity="0.55"/></pattern>
+</defs>
+<rect x="0.0" y="0.0" width="1600.0" height="620.0" rx="0" ry="0" fill="#FFFFFF" stroke="none"/>
+<text x="32.0" y="35.0" font-family="'Segoe UI Light', 'Helvetica Neue', Arial, sans-serif" font-size="21.5" font-weight="300" fill="#1A1A1A" text-anchor="start">Core Theory I — PCLQ Rotation, Polar Kronecker Transpose &amp; Carry-Free SWAR</text>
+<text x="1568.0" y="34.0" font-family="'Consolas', 'Cascadia Mono', 'Courier New', monospace" font-size="10.2" font-weight="400" fill="#767F8A" text-anchor="end">formal/PclqRtInvariants.lean  |  Theorems 1–5 (Axiom-Clean Lean 4)</text>
+<line x1="32.0" y1="50.0" x2="1568.0" y2="50.0" stroke="#D6DBE2" stroke-width="1.1"/>
+<line x1="536.0" y1="68.0" x2="536.0" y2="596.0" stroke="#D6DBE2" stroke-width="1.0"/>
+<line x1="1072.0" y1="68.0" x2="1072.0" y2="596.0" stroke="#D6DBE2" stroke-width="1.0"/>
+<text x="32.0" y="82.0" font-family="'Helvetica Neue', Arial, 'Segoe UI', sans-serif" font-size="16.0" font-weight="700" fill="#1A1A1A" text-anchor="start">a</text>
+<text x="52.0" y="81.5" font-family="'Helvetica Neue', Arial, 'Segoe UI', sans-serif" font-size="12.6" font-weight="600" fill="#1A1A1A" text-anchor="start">2-Pass Hadamard Q_L &amp; PCLQ Lattice</text>
+<text x="516.0" y="81.0" font-family="'Consolas', 'Cascadia Mono', 'Courier New', monospace" font-size="9.2" font-weight="500" fill="#767F8A" text-anchor="end">N = 16,384</text>
+<rect x="32.0" y="98.0" width="484.0" height="152.0" rx="0" ry="0" fill="#F6F7F9" stroke="#AEB7C2" stroke-width="1.0"/>
+<text x="44.0" y="116.0" font-family="'Consolas', 'Cascadia Mono', 'Courier New', monospace" font-size="10.2" font-weight="600" fill="#1A1A1A" text-anchor="start">Orthonormal Input Rotation:  Q_L = H_128 · diag(s2) · P_stride · H_128</text>
+<rect x="46.0" y="128.0" width="78.0" height="50.0" rx="0" ry="0" fill="#FFFFFF" stroke="#5C6670" stroke-width="1.1"/>
+<text x="85.0" y="149.0" font-family="'Consolas', 'Cascadia Mono', 'Courier New', monospace" font-size="10.2" font-weight="700" fill="#1A1A1A" text-anchor="middle">x (BF16)</text>
+<text x="85.0" y="166.0" font-family="'Helvetica Neue', Arial, 'Segoe UI', sans-serif" font-size="9.0" font-weight="500" fill="#5C6670" text-anchor="middle">× su</text>
+<line x1="124.0" y1="153.0" x2="138.0" y2="153.0" stroke="#4D5560" stroke-width="1.2" marker-end="url(#arrow)"/>
+<rect x="140.0" y="128.0" width="78.0" height="50.0" rx="0" ry="0" fill="#EDF6F3" stroke="#2B8A6E" stroke-width="1.1"/>
+<text x="179.0" y="149.0" font-family="'Consolas', 'Cascadia Mono', 'Courier New', monospace" font-size="10.2" font-weight="700" fill="#1A1A1A" text-anchor="middle">H_128</text>
+<text x="179.0" y="166.0" font-family="'Helvetica Neue', Arial, 'Segoe UI', sans-serif" font-size="9.0" font-weight="500" fill="#2B8A6E" text-anchor="middle">Warp Reg</text>
+<line x1="218.0" y1="153.0" x2="232.0" y2="153.0" stroke="#4D5560" stroke-width="1.2" marker-end="url(#arrow)"/>
+<rect x="234.0" y="128.0" width="78.0" height="50.0" rx="0" ry="0" fill="#EEF4FB" stroke="#3B73B9" stroke-width="1.1"/>
+<text x="273.0" y="149.0" font-family="'Consolas', 'Cascadia Mono', 'Courier New', monospace" font-size="10.2" font-weight="700" fill="#1A1A1A" text-anchor="middle">P_stride</text>
+<text x="273.0" y="166.0" font-family="'Helvetica Neue', Arial, 'Segoe UI', sans-serif" font-size="9.0" font-weight="500" fill="#3B73B9" text-anchor="middle">FastDiv</text>
+<line x1="312.0" y1="153.0" x2="326.0" y2="153.0" stroke="#4D5560" stroke-width="1.2" marker-end="url(#arrow)"/>
+<rect x="328.0" y="128.0" width="78.0" height="50.0" rx="0" ry="0" fill="#F3F0FA" stroke="#725AC1" stroke-width="1.1"/>
+<text x="367.0" y="149.0" font-family="'Consolas', 'Cascadia Mono', 'Courier New', monospace" font-size="10.2" font-weight="700" fill="#1A1A1A" text-anchor="middle">× s2</text>
+<text x="367.0" y="166.0" font-family="'Helvetica Neue', Arial, 'Segoe UI', sans-serif" font-size="9.0" font-weight="500" fill="#725AC1" text-anchor="middle">0-bit Seed</text>
+<line x1="406.0" y1="153.0" x2="420.0" y2="153.0" stroke="#4D5560" stroke-width="1.2" marker-end="url(#arrow)"/>
+<rect x="422.0" y="128.0" width="78.0" height="50.0" rx="0" ry="0" fill="#EDF6F3" stroke="#2B8A6E" stroke-width="1.1"/>
+<text x="461.0" y="149.0" font-family="'Consolas', 'Cascadia Mono', 'Courier New', monospace" font-size="10.2" font-weight="700" fill="#1A1A1A" text-anchor="middle">H_128</text>
+<text x="461.0" y="166.0" font-family="'Helvetica Neue', Arial, 'Segoe UI', sans-serif" font-size="9.0" font-weight="500" fill="#2B8A6E" text-anchor="middle">Quant i8</text>
+<rect x="46.0" y="192.0" width="456.0" height="46.0" rx="0" ry="0" fill="#FFFFFF" stroke="#D6DBE2" stroke-width="1.0"/>
+<text x="56.0" y="210.0" font-family="'Helvetica Neue', Arial, 'Segoe UI', sans-serif" font-size="9.6" font-weight="600" fill="#1A1A1A" text-anchor="start">SMEM-Adaptive Staging:</text>
+<text x="190.0" y="210.0" font-family="'Consolas', 'Cascadia Mono', 'Courier New', monospace" font-size="9.6" font-weight="600" fill="#3B73B9" text-anchor="start">FP32 SMEM  -&gt;  FP16 SMEM (K &lt;= 49,152)  -&gt;  L2 Tiled</text>
+<text x="56.0" y="227.0" font-family="'Helvetica Neue', Arial, 'Segoe UI', sans-serif" font-size="9.3" font-weight="400" fill="#4D5560" text-anchor="start">Sinkhorn RMS (su, sv) + Block-LDLQ Hessian refit concentrate weight energy.</text>
+<rect x="32.0" y="266.0" width="484.0" height="326.0" rx="0" ry="0" fill="#FFFFFF" stroke="#AEB7C2" stroke-width="1.0"/>
+<rect x="32.0" y="266.0" width="484.0" height="26.0" rx="0" ry="0" fill="#EDF0F4" stroke="none"/>
+<line x1="32.0" y1="292.0" x2="516.0" y2="292.0" stroke="#D6DBE2" stroke-width="1.0"/>
+<text x="44.0" y="283.0" font-family="'Helvetica Neue', Arial, 'Segoe UI', sans-serif" font-size="10.6" font-weight="600" fill="#1A1A1A" text-anchor="start">PCLQ Weight Tile Decomposition (N = 16,384,  G_4 ⊗ G_4096)</text>
+<rect x="46.0" y="306.0" width="220.0" height="108.0" rx="0" ry="0" fill="#EDF6F3" stroke="#2B8A6E" stroke-width="1.0"/>
+<rect x="46.0" y="306.0" width="3.5" height="108.0" rx="0" ry="0" fill="#2B8A6E" stroke="none"/>
+<text x="59.5" y="324.0" font-family="'Helvetica Neue', Arial, 'Segoe UI', sans-serif" font-size="10.5" font-weight="600" fill="#1A1A1A" text-anchor="start">Base Integer Symbols q</text>
+<text x="59.5" y="341.0" font-family="'Consolas', 'Cascadia Mono', 'Courier New', monospace" font-size="9.4" font-weight="400" fill="#1A1A1A" text-anchor="start">q in [-15, 15] (Mode A / B)</text>
+<text x="59.5" y="356.0" font-family="'Helvetica Neue', Arial, 'Segoe UI', sans-serif" font-size="9.4" font-weight="400" fill="#4D5560" text-anchor="start">Canonical prefix codes</text>
+<text x="59.5" y="371.0" font-family="'Helvetica Neue', Arial, 'Segoe UI', sans-serif" font-size="9.4" font-weight="400" fill="#4D5560" text-anchor="start">Direct 10-bit LUT decode</text>
+<text x="59.5" y="386.0" font-family="'Consolas', 'Cascadia Mono', 'Courier New', monospace" font-size="9.4" font-weight="400" fill="#2B8A6E" text-anchor="start">0-ANS / 0-Mul / 0-FIFO</text>
+<rect x="282.0" y="306.0" width="220.0" height="108.0" rx="0" ry="0" fill="#EEF4FB" stroke="#3B73B9" stroke-width="1.0"/>
+<rect x="282.0" y="306.0" width="3.5" height="108.0" rx="0" ry="0" fill="#3B73B9" stroke="none"/>
+<text x="295.5" y="324.0" font-family="'Helvetica Neue', Arial, 'Segoe UI', sans-serif" font-size="10.5" font-weight="600" fill="#1A1A1A" text-anchor="start">Polar Coset Bits (ps, neg)</text>
+<text x="295.5" y="341.0" font-family="'Consolas', 'Cascadia Mono', 'Courier New', monospace" font-size="9.4" font-weight="400" fill="#1A1A1A" text-anchor="start">c0 = ps (LSB), c1 = neg (sign)</text>
+<text x="295.5" y="356.0" font-family="'Helvetica Neue', Arial, 'Segoe UI', sans-serif" font-size="9.4" font-weight="400" fill="#4D5560" text-anchor="start">G_2^(⊗14) over GF(2)</text>
+<text x="295.5" y="371.0" font-family="'Helvetica Neue', Arial, 'Segoe UI', sans-serif" font-size="9.4" font-weight="400" fill="#4D5560" text-anchor="start">Warp XOR + SHFL butterflies</text>
+<text x="295.5" y="386.0" font-family="'Consolas', 'Cascadia Mono', 'Courier New', monospace" font-size="9.4" font-weight="400" fill="#3B73B9" text-anchor="start">0-Mul bitwise Polar invert</text>
+<polyline points="156.0,414.0 156.0,434.0 260.0,434.0 260.0,446.0" fill="none" stroke="#2B8A6E" stroke-width="1.3" stroke-linejoin="miter" marker-end="url(#arrow-teal)"/>
+<polyline points="392.0,414.0 392.0,434.0 288.0,434.0 288.0,446.0" fill="none" stroke="#3B73B9" stroke-width="1.3" stroke-linejoin="miter" marker-end="url(#arrow-blue)"/>
+<rect x="46.0" y="450.0" width="456.0" height="62.0" rx="0" ry="0" fill="#F6F7F9" stroke="#1A1A1A" stroke-width="1.2"/>
+<text x="274.0" y="474.0" font-family="'Consolas', 'Cascadia Mono', 'Courier New', monospace" font-size="13.0" font-weight="700" fill="#1A1A1A" text-anchor="middle">w  =  (-1)^neg · ( 8q + 2·ps + 1 ) · Δ_tile</text>
+<text x="274.0" y="497.0" font-family="'Consolas', 'Cascadia Mono', 'Courier New', monospace" font-size="9.5" font-weight="500" fill="#4D5560" text-anchor="middle">Pre-fused  Δ_tile = 0.5 · δ[di] · rms     |     Signed INT8 odd integer -&gt; DP4A</text>
+<rect x="46.0" y="524.0" width="456.0" height="56.0" rx="0" ry="0" fill="#FDF3EC" stroke="#D97736" stroke-width="1.0"/>
+<rect x="46.0" y="524.0" width="3.0" height="56.0" rx="0" ry="0" fill="#D97736" stroke="none"/>
+<text x="59.0" y="542.0" font-family="'Helvetica Neue', Arial, 'Segoe UI', sans-serif" font-size="10.2" font-weight="600" fill="#1A1A1A" text-anchor="start">Lossless Transcode &amp; Sparse Outlier Safety Net</text>
+<text x="59.0" y="559.0" font-family="'Helvetica Neue', Arial, 'Segoe UI', sans-serif" font-size="9.4" font-weight="400" fill="#4D5560" text-anchor="start">0.000000 dB archive parity; 0 outlier entries on standard tiles -&gt; 0 overhead.</text>
+<text x="556.0" y="82.0" font-family="'Helvetica Neue', Arial, 'Segoe UI', sans-serif" font-size="16.0" font-weight="700" fill="#1A1A1A" text-anchor="start">b</text>
+<text x="576.0" y="81.5" font-family="'Helvetica Neue', Arial, 'Segoe UI', sans-serif" font-size="12.6" font-weight="600" fill="#1A1A1A" text-anchor="start">Exact Polar Kronecker Transpose</text>
+<text x="1052.0" y="81.0" font-family="'Consolas', 'Cascadia Mono', 'Courier New', monospace" font-size="9.2" font-weight="500" fill="#767F8A" text-anchor="end">Theorem 1</text>
+<rect x="556.0" y="98.0" width="496.0" height="354.0" rx="0" ry="0" fill="#F6F7F9" stroke="#AEB7C2" stroke-width="1.0"/>
+<text x="568.0" y="117.0" font-family="'Helvetica Neue', Arial, 'Segoe UI', sans-serif" font-size="10.2" font-weight="600" fill="#1A1A1A" text-anchor="start">Commutative Identity for Any Power-of-Two Tile (2^a × 2^b = 16,384)</text>
+<rect x="574.0" y="130.0" width="176.0" height="108.0" rx="0" ry="0" fill="#FFFFFF" stroke="#5C6670" stroke-width="1.2"/>
+<text x="662.0" y="148.0" font-family="'Consolas', 'Cascadia Mono', 'Courier New', monospace" font-size="10.6" font-weight="700" fill="#1A1A1A" text-anchor="middle">U  [blk_k, blk_n]</text>
+<text x="662.0" y="163.0" font-family="'Consolas', 'Cascadia Mono', 'Courier New', monospace" font-size="9.0" font-weight="500" fill="#5C6670" text-anchor="middle">Archive (e.g. 64×256)</text>
+<rect x="598.0" y="172.0" width="21.3" height="18.0" rx="0" ry="0" fill="#5C6670" stroke="#AEB7C2" stroke-width="0.6"/>
+<rect x="619.3" y="172.0" width="21.3" height="18.0" rx="0" ry="0" fill="#FFFFFF" stroke="#AEB7C2" stroke-width="0.6"/>
+<rect x="640.7" y="172.0" width="21.3" height="18.0" rx="0" ry="0" fill="#FFFFFF" stroke="#AEB7C2" stroke-width="0.6"/>
+<rect x="662.0" y="172.0" width="21.3" height="18.0" rx="0" ry="0" fill="#FFFFFF" stroke="#AEB7C2" stroke-width="0.6"/>
+<rect x="683.3" y="172.0" width="21.3" height="18.0" rx="0" ry="0" fill="#FFFFFF" stroke="#AEB7C2" stroke-width="0.6"/>
+<rect x="704.7" y="172.0" width="21.3" height="18.0" rx="0" ry="0" fill="#FFFFFF" stroke="#AEB7C2" stroke-width="0.6"/>
+<rect x="598.0" y="190.0" width="21.3" height="18.0" rx="0" ry="0" fill="#5C6670" stroke="#AEB7C2" stroke-width="0.6"/>
+<rect x="619.3" y="190.0" width="21.3" height="18.0" rx="0" ry="0" fill="#FFFFFF" stroke="#AEB7C2" stroke-width="0.6"/>
+<rect x="640.7" y="190.0" width="21.3" height="18.0" rx="0" ry="0" fill="#FFFFFF" stroke="#AEB7C2" stroke-width="0.6"/>
+<rect x="662.0" y="190.0" width="21.3" height="18.0" rx="0" ry="0" fill="#FFFFFF" stroke="#AEB7C2" stroke-width="0.6"/>
+<rect x="683.3" y="190.0" width="21.3" height="18.0" rx="0" ry="0" fill="#FFFFFF" stroke="#AEB7C2" stroke-width="0.6"/>
+<rect x="704.7" y="190.0" width="21.3" height="18.0" rx="0" ry="0" fill="#FFFFFF" stroke="#AEB7C2" stroke-width="0.6"/>
+<rect x="598.0" y="208.0" width="21.3" height="18.0" rx="0" ry="0" fill="#5C6670" stroke="#AEB7C2" stroke-width="0.6"/>
+<rect x="619.3" y="208.0" width="21.3" height="18.0" rx="0" ry="0" fill="#FFFFFF" stroke="#AEB7C2" stroke-width="0.6"/>
+<rect x="640.7" y="208.0" width="21.3" height="18.0" rx="0" ry="0" fill="#FFFFFF" stroke="#AEB7C2" stroke-width="0.6"/>
+<rect x="662.0" y="208.0" width="21.3" height="18.0" rx="0" ry="0" fill="#FFFFFF" stroke="#AEB7C2" stroke-width="0.6"/>
+<rect x="683.3" y="208.0" width="21.3" height="18.0" rx="0" ry="0" fill="#FFFFFF" stroke="#AEB7C2" stroke-width="0.6"/>
+<rect x="704.7" y="208.0" width="21.3" height="18.0" rx="0" ry="0" fill="#FFFFFF" stroke="#AEB7C2" stroke-width="0.6"/>
+<rect x="858.0" y="130.0" width="176.0" height="108.0" rx="0" ry="0" fill="#EEF4FB" stroke="#3B73B9" stroke-width="1.2"/>
+<text x="946.0" y="148.0" font-family="'Consolas', 'Cascadia Mono', 'Courier New', monospace" font-size="10.6" font-weight="700" fill="#1A1A1A" text-anchor="middle">U^T [blk_n, blk_k]</text>
+<text x="946.0" y="163.0" font-family="'Consolas', 'Cascadia Mono', 'Courier New', monospace" font-size="9.0" font-weight="500" fill="#3B73B9" text-anchor="middle">Runtime (256×64)</text>
+<rect x="882.0" y="172.0" width="42.7" height="9.0" rx="0" ry="0" fill="#3B73B9" stroke="#AEB7C2" stroke-width="0.6"/>
+<rect x="924.7" y="172.0" width="42.7" height="9.0" rx="0" ry="0" fill="#3B73B9" stroke="#AEB7C2" stroke-width="0.6"/>
+<rect x="967.3" y="172.0" width="42.7" height="9.0" rx="0" ry="0" fill="#3B73B9" stroke="#AEB7C2" stroke-width="0.6"/>
+<rect x="882.0" y="181.0" width="42.7" height="9.0" rx="0" ry="0" fill="#FFFFFF" stroke="#AEB7C2" stroke-width="0.6"/>
+<rect x="924.7" y="181.0" width="42.7" height="9.0" rx="0" ry="0" fill="#FFFFFF" stroke="#AEB7C2" stroke-width="0.6"/>
+<rect x="967.3" y="181.0" width="42.7" height="9.0" rx="0" ry="0" fill="#FFFFFF" stroke="#AEB7C2" stroke-width="0.6"/>
+<rect x="882.0" y="190.0" width="42.7" height="9.0" rx="0" ry="0" fill="#FFFFFF" stroke="#AEB7C2" stroke-width="0.6"/>
+<rect x="924.7" y="190.0" width="42.7" height="9.0" rx="0" ry="0" fill="#FFFFFF" stroke="#AEB7C2" stroke-width="0.6"/>
+<rect x="967.3" y="190.0" width="42.7" height="9.0" rx="0" ry="0" fill="#FFFFFF" stroke="#AEB7C2" stroke-width="0.6"/>
+<rect x="882.0" y="199.0" width="42.7" height="9.0" rx="0" ry="0" fill="#FFFFFF" stroke="#AEB7C2" stroke-width="0.6"/>
+<rect x="924.7" y="199.0" width="42.7" height="9.0" rx="0" ry="0" fill="#FFFFFF" stroke="#AEB7C2" stroke-width="0.6"/>
+<rect x="967.3" y="199.0" width="42.7" height="9.0" rx="0" ry="0" fill="#FFFFFF" stroke="#AEB7C2" stroke-width="0.6"/>
+<rect x="882.0" y="208.0" width="42.7" height="9.0" rx="0" ry="0" fill="#FFFFFF" stroke="#AEB7C2" stroke-width="0.6"/>
+<rect x="924.7" y="208.0" width="42.7" height="9.0" rx="0" ry="0" fill="#FFFFFF" stroke="#AEB7C2" stroke-width="0.6"/>
+<rect x="967.3" y="208.0" width="42.7" height="9.0" rx="0" ry="0" fill="#FFFFFF" stroke="#AEB7C2" stroke-width="0.6"/>
+<rect x="882.0" y="217.0" width="42.7" height="9.0" rx="0" ry="0" fill="#FFFFFF" stroke="#AEB7C2" stroke-width="0.6"/>
+<rect x="924.7" y="217.0" width="42.7" height="9.0" rx="0" ry="0" fill="#FFFFFF" stroke="#AEB7C2" stroke-width="0.6"/>
+<rect x="967.3" y="217.0" width="42.7" height="9.0" rx="0" ry="0" fill="#FFFFFF" stroke="#AEB7C2" stroke-width="0.6"/>
+<line x1="750.0" y1="184.0" x2="854.0" y2="184.0" stroke="#3B73B9" stroke-width="1.5" marker-end="url(#arrow-blue)"/>
+<text x="804.0" y="175.0" font-family="'Helvetica Neue', Arial, 'Segoe UI', sans-serif" font-size="9.4" font-weight="600" fill="#3B73B9" text-anchor="middle">Offline Transpose</text>
+<text x="804.0" y="199.0" font-family="'Consolas', 'Cascadia Mono', 'Courier New', monospace" font-size="8.8" font-weight="500" fill="#767F8A" text-anchor="middle">(u_T, dither_T)</text>
+<line x1="662.0" y1="238.0" x2="662.0" y2="314.0" stroke="#4D5560" stroke-width="1.5" marker-end="url(#arrow)"/>
+<text x="670.0" y="272.0" font-family="'Consolas', 'Cascadia Mono', 'Courier New', monospace" font-size="9.2" font-weight="600" fill="#4D5560" text-anchor="start">polarEval(a+b)</text>
+<text x="670.0" y="286.0" font-family="'Helvetica Neue', Arial, 'Segoe UI', sans-serif" font-size="8.8" font-weight="400" fill="#767F8A" text-anchor="start">1D row-major</text>
+<line x1="946.0" y1="238.0" x2="946.0" y2="314.0" stroke="#2B8A6E" stroke-width="1.6" marker-end="url(#arrow-teal)"/>
+<text x="938.0" y="272.0" font-family="'Consolas', 'Cascadia Mono', 'Courier New', monospace" font-size="9.2" font-weight="600" fill="#2B8A6E" text-anchor="end">polarEval(b+a)</text>
+<text x="938.0" y="286.0" font-family="'Helvetica Neue', Arial, 'Segoe UI', sans-serif" font-size="8.8" font-weight="500" fill="#2B8A6E" text-anchor="end">Warp-contiguous</text>
+<rect x="574.0" y="318.0" width="176.0" height="62.0" rx="0" ry="0" fill="#FFFFFF" stroke="#5C6670" stroke-width="1.2"/>
+<text x="662.0" y="344.0" font-family="'Consolas', 'Cascadia Mono', 'Courier New', monospace" font-size="10.8" font-weight="700" fill="#1A1A1A" text-anchor="middle">polar( vec(U) )</text>
+<text x="662.0" y="364.0" font-family="'Helvetica Neue', Arial, 'Segoe UI', sans-serif" font-size="9.0" font-weight="400" fill="#B84A39" text-anchor="middle">Requires runtime transpose</text>
+<rect x="858.0" y="318.0" width="176.0" height="62.0" rx="0" ry="0" fill="#EDF6F3" stroke="#2B8A6E" stroke-width="1.5"/>
+<text x="946.0" y="344.0" font-family="'Consolas', 'Cascadia Mono', 'Courier New', monospace" font-size="10.8" font-weight="700" fill="#2B8A6E" text-anchor="middle">polar( vec(U^T) )</text>
+<text x="946.0" y="364.0" font-family="'Consolas', 'Cascadia Mono', 'Courier New', monospace" font-size="9.2" font-weight="600" fill="#1A1A1A" text-anchor="middle">Exact = vec(polar(U)^T)</text>
+<line x1="750.0" y1="349.0" x2="854.0" y2="349.0" stroke="#2B8A6E" stroke-width="1.5" stroke-dasharray="4,2" marker-end="url(#arrow-teal)"/>
+<text x="804.0" y="341.0" font-family="'Helvetica Neue', Arial, 'Segoe UI', sans-serif" font-size="9.2" font-weight="600" fill="#2B8A6E" text-anchor="middle">Transpose</text>
+<text x="804.0" y="364.0" font-family="'Consolas', 'Cascadia Mono', 'Courier New', monospace" font-size="8.8" font-weight="700" fill="#2B8A6E" text-anchor="middle">EXACT EQUAL</text>
+<rect x="574.0" y="392.0" width="460.0" height="48.0" rx="0" ry="0" fill="#FFFFFF" stroke="#725AC1" stroke-width="1.1"/>
+<text x="804.0" y="412.0" font-family="'Helvetica Neue', Arial, 'Segoe UI', sans-serif" font-size="9.6" font-weight="600" fill="#725AC1" text-anchor="middle">Proof Structure (Fubini Commutativity over GF(2)):</text>
+<text x="804.0" y="429.0" font-family="'Consolas', 'Cascadia Mono', 'Courier New', monospace" font-size="9.4" font-weight="600" fill="#1A1A1A" text-anchor="middle">polarEval(a+b, flat(U)) = polar2D(a,b,U) = polar2D(b,a,U^T)  [Thm 1]</text>
+<rect x="556.0" y="468.0" width="496.0" height="124.0" rx="0" ry="0" fill="#FFFFFF" stroke="#AEB7C2" stroke-width="1.0"/>
+<rect x="556.0" y="468.0" width="3.5" height="124.0" rx="0" ry="0" fill="#2B8A6E" stroke="none"/>
+<text x="569.5" y="486.0" font-family="'Helvetica Neue', Arial, 'Segoe UI', sans-serif" font-size="11.2" font-weight="600" fill="#1A1A1A" text-anchor="start">Why This Matters on GPU (Zero Runtime Transpose)</text>
+<text x="569.5" y="503.0" font-family="'Helvetica Neue', Arial, 'Segoe UI', sans-serif" font-size="9.8" font-weight="400" fill="#4D5560" text-anchor="start">Offline transcoder transposes info_mask &amp; dither once (0 B extra).</text>
+<text x="569.5" y="520.5" font-family="'Helvetica Neue', Arial, 'Segoe UI', sans-serif" font-size="9.8" font-weight="400" fill="#4D5560" text-anchor="start">Each warp decodes contiguous K-segments for one output neuron n.</text>
+<text x="569.5" y="538.0" font-family="'Helvetica Neue', Arial, 'Segoe UI', sans-serif" font-size="9.8" font-weight="400" fill="#4D5560" text-anchor="start">Eliminates SMEM matrix transpose &amp; bank conflicts before DP4A.</text>
+<text x="569.5" y="555.5" font-family="'Consolas', 'Cascadia Mono', 'Courier New', monospace" font-size="9.8" font-weight="400" fill="#2B8A6E" text-anchor="start">Proven for ALL (2^a, 2^b): (7,7)=128x128 &amp; (6,8)=64x256 tiles.</text>
+<text x="1092.0" y="82.0" font-family="'Helvetica Neue', Arial, 'Segoe UI', sans-serif" font-size="16.0" font-weight="700" fill="#1A1A1A" text-anchor="start">c</text>
+<text x="1112.0" y="81.5" font-family="'Helvetica Neue', Arial, 'Segoe UI', sans-serif" font-size="12.6" font-weight="600" fill="#1A1A1A" text-anchor="start">7-Op Carry-Free SWAR &amp; Dual Stream</text>
+<text x="1568.0" y="81.0" font-family="'Consolas', 'Cascadia Mono', 'Courier New', monospace" font-size="9.2" font-weight="500" fill="#767F8A" text-anchor="end">Theorems 2–5</text>
+<rect x="1092.0" y="98.0" width="476.0" height="326.0" rx="0" ry="0" fill="#FFFFFF" stroke="#AEB7C2" stroke-width="1.0"/>
+<rect x="1092.0" y="98.0" width="476.0" height="26.0" rx="0" ry="0" fill="#EDF0F4" stroke="none"/>
+<line x1="1092.0" y1="124.0" x2="1568.0" y2="124.0" stroke="#D6DBE2" stroke-width="1.0"/>
+<text x="1104.0" y="115.0" font-family="'Helvetica Neue', Arial, 'Segoe UI', sans-serif" font-size="10.4" font-weight="600" fill="#1A1A1A" text-anchor="start">4-Lane Packed 32-Bit SWAR Register (b0 = 8q + 1 mod 256)</text>
+<rect x="1108.0" y="138.0" width="108.0" height="48.0" rx="0" ry="0" fill="#F6F7F9" stroke="#AEB7C2" stroke-width="1.0"/>
+<text x="1162.0" y="153.0" font-family="'Consolas', 'Cascadia Mono', 'Courier New', monospace" font-size="9.4" font-weight="600" fill="#1A1A1A" text-anchor="middle">Byte 3 (q3)</text>
+<rect x="1112.0" y="160.0" width="56.0" height="19.0" rx="0" ry="0" fill="#FFFFFF" stroke="#D6DBE2" stroke-width="0.8"/>
+<text x="1140.0" y="173.0" font-family="'Consolas', 'Cascadia Mono', 'Courier New', monospace" font-size="8.8" font-weight="600" fill="#4D5560" text-anchor="middle">8q</text>
+<rect x="1168.0" y="160.0" width="22.0" height="19.0" rx="0" ry="0" fill="#EDF6F3" stroke="#2B8A6E" stroke-width="0.9"/>
+<text x="1179.0" y="173.0" font-family="'Consolas', 'Cascadia Mono', 'Courier New', monospace" font-size="9.0" font-weight="700" fill="#2B8A6E" text-anchor="middle">0</text>
+<rect x="1190.0" y="160.0" width="22.0" height="19.0" rx="0" ry="0" fill="#FDF3EC" stroke="#D97736" stroke-width="0.9"/>
+<text x="1201.0" y="173.0" font-family="'Consolas', 'Cascadia Mono', 'Courier New', monospace" font-size="9.0" font-weight="700" fill="#D97736" text-anchor="middle">1</text>
+<rect x="1220.0" y="138.0" width="108.0" height="48.0" rx="0" ry="0" fill="#F6F7F9" stroke="#AEB7C2" stroke-width="1.0"/>
+<text x="1274.0" y="153.0" font-family="'Consolas', 'Cascadia Mono', 'Courier New', monospace" font-size="9.4" font-weight="600" fill="#1A1A1A" text-anchor="middle">Byte 2 (q2)</text>
+<rect x="1224.0" y="160.0" width="56.0" height="19.0" rx="0" ry="0" fill="#FFFFFF" stroke="#D6DBE2" stroke-width="0.8"/>
+<text x="1252.0" y="173.0" font-family="'Consolas', 'Cascadia Mono', 'Courier New', monospace" font-size="8.8" font-weight="600" fill="#4D5560" text-anchor="middle">8q</text>
+<rect x="1280.0" y="160.0" width="22.0" height="19.0" rx="0" ry="0" fill="#EDF6F3" stroke="#2B8A6E" stroke-width="0.9"/>
+<text x="1291.0" y="173.0" font-family="'Consolas', 'Cascadia Mono', 'Courier New', monospace" font-size="9.0" font-weight="700" fill="#2B8A6E" text-anchor="middle">0</text>
+<rect x="1302.0" y="160.0" width="22.0" height="19.0" rx="0" ry="0" fill="#FDF3EC" stroke="#D97736" stroke-width="0.9"/>
+<text x="1313.0" y="173.0" font-family="'Consolas', 'Cascadia Mono', 'Courier New', monospace" font-size="9.0" font-weight="700" fill="#D97736" text-anchor="middle">1</text>
+<rect x="1332.0" y="138.0" width="108.0" height="48.0" rx="0" ry="0" fill="#F6F7F9" stroke="#AEB7C2" stroke-width="1.0"/>
+<text x="1386.0" y="153.0" font-family="'Consolas', 'Cascadia Mono', 'Courier New', monospace" font-size="9.4" font-weight="600" fill="#1A1A1A" text-anchor="middle">Byte 1 (q1)</text>
+<rect x="1336.0" y="160.0" width="56.0" height="19.0" rx="0" ry="0" fill="#FFFFFF" stroke="#D6DBE2" stroke-width="0.8"/>
+<text x="1364.0" y="173.0" font-family="'Consolas', 'Cascadia Mono', 'Courier New', monospace" font-size="8.8" font-weight="600" fill="#4D5560" text-anchor="middle">8q</text>
+<rect x="1392.0" y="160.0" width="22.0" height="19.0" rx="0" ry="0" fill="#EDF6F3" stroke="#2B8A6E" stroke-width="0.9"/>
+<text x="1403.0" y="173.0" font-family="'Consolas', 'Cascadia Mono', 'Courier New', monospace" font-size="9.0" font-weight="700" fill="#2B8A6E" text-anchor="middle">0</text>
+<rect x="1414.0" y="160.0" width="22.0" height="19.0" rx="0" ry="0" fill="#FDF3EC" stroke="#D97736" stroke-width="0.9"/>
+<text x="1425.0" y="173.0" font-family="'Consolas', 'Cascadia Mono', 'Courier New', monospace" font-size="9.0" font-weight="700" fill="#D97736" text-anchor="middle">1</text>
+<rect x="1444.0" y="138.0" width="108.0" height="48.0" rx="0" ry="0" fill="#F6F7F9" stroke="#AEB7C2" stroke-width="1.0"/>
+<text x="1498.0" y="153.0" font-family="'Consolas', 'Cascadia Mono', 'Courier New', monospace" font-size="9.4" font-weight="600" fill="#1A1A1A" text-anchor="middle">Byte 0 (q0)</text>
+<rect x="1448.0" y="160.0" width="56.0" height="19.0" rx="0" ry="0" fill="#FFFFFF" stroke="#D6DBE2" stroke-width="0.8"/>
+<text x="1476.0" y="173.0" font-family="'Consolas', 'Cascadia Mono', 'Courier New', monospace" font-size="8.8" font-weight="600" fill="#4D5560" text-anchor="middle">8q</text>
+<rect x="1504.0" y="160.0" width="22.0" height="19.0" rx="0" ry="0" fill="#EDF6F3" stroke="#2B8A6E" stroke-width="0.9"/>
+<text x="1515.0" y="173.0" font-family="'Consolas', 'Cascadia Mono', 'Courier New', monospace" font-size="9.0" font-weight="700" fill="#2B8A6E" text-anchor="middle">0</text>
+<rect x="1526.0" y="160.0" width="22.0" height="19.0" rx="0" ry="0" fill="#FDF3EC" stroke="#D97736" stroke-width="0.9"/>
+<text x="1537.0" y="173.0" font-family="'Consolas', 'Cascadia Mono', 'Courier New', monospace" font-size="9.0" font-weight="700" fill="#D97736" text-anchor="middle">1</text>
+<text x="1108.0" y="202.0" font-family="'Consolas', 'Cascadia Mono', 'Courier New', monospace" font-size="9.0" font-weight="600" fill="#2B8A6E" text-anchor="start">bit 1 = 0  (free slot for +2·ps OR)</text>
+<text x="1552.0" y="202.0" font-family="'Consolas', 'Cascadia Mono', 'Courier New', monospace" font-size="9.0" font-weight="600" fill="#D97736" text-anchor="end">bit 0 = 1  (strictly odd -&gt; 0 carry)</text>
+<rect x="1106.0" y="216.0" width="448.0" height="60.0" rx="0" ry="0" fill="#EDF6F3" stroke="#2B8A6E" stroke-width="1.0"/>
+<rect x="1106.0" y="216.0" width="3.5" height="60.0" rx="0" ry="0" fill="#2B8A6E" stroke="none"/>
+<text x="1118.0" y="232.0" font-family="'Helvetica Neue', Arial, 'Segoe UI', sans-serif" font-size="9.8" font-weight="600" fill="#1A1A1A" text-anchor="start">Step 1: Carry-Free +2·ps Spread  [Theorem 2]</text>
+<text x="1118.0" y="249.0" font-family="'Consolas', 'Cascadia Mono', 'Courier New', monospace" font-size="9.5" font-weight="700" fill="#2B8A6E" text-anchor="start">pk |= (ps4 * 0x00408102u) &amp; 0x02020202u;</text>
+<text x="1118.0" y="265.0" font-family="'Helvetica Neue', Arial, 'Segoe UI', sans-serif" font-size="9.1" font-weight="400" fill="#4D5560" text-anchor="start">Bit k of ps4 lands on bit 8k+1; OR adds +2·ps with 0 carry.</text>
+<rect x="1106.0" y="284.0" width="448.0" height="60.0" rx="0" ry="0" fill="#EEF4FB" stroke="#3B73B9" stroke-width="1.0"/>
+<rect x="1106.0" y="284.0" width="3.5" height="60.0" rx="0" ry="0" fill="#3B73B9" stroke="none"/>
+<text x="1118.0" y="300.0" font-family="'Helvetica Neue', Arial, 'Segoe UI', sans-serif" font-size="9.8" font-weight="600" fill="#1A1A1A" text-anchor="start">Step 2: 1-Mul 4-Lane Sign Mask  [Theorem 3]</text>
+<text x="1118.0" y="317.0" font-family="'Consolas', 'Cascadia Mono', 'Courier New', monospace" font-size="9.5" font-weight="700" fill="#3B73B9" text-anchor="start">nl = (neg4 * 0x00204081u) &amp; 0x01010101u;  mask = nl * 0xFFu;</text>
+<text x="1118.0" y="333.0" font-family="'Helvetica Neue', Arial, 'Segoe UI', sans-serif" font-size="9.1" font-weight="400" fill="#4D5560" text-anchor="start">Expands 4 sign bits into 4 full byte masks (0xFF / 0x00).</text>
+<rect x="1106.0" y="352.0" width="448.0" height="60.0" rx="0" ry="0" fill="#FDF3EC" stroke="#D97736" stroke-width="1.0"/>
+<rect x="1106.0" y="352.0" width="3.5" height="60.0" rx="0" ry="0" fill="#D97736" stroke="none"/>
+<text x="1118.0" y="368.0" font-family="'Helvetica Neue', Arial, 'Segoe UI', sans-serif" font-size="9.8" font-weight="600" fill="#1A1A1A" text-anchor="start">Step 3: Zero-Carry Odd Negation  [Theorem 4]</text>
+<text x="1118.0" y="385.0" font-family="'Consolas', 'Cascadia Mono', 'Courier New', monospace" font-size="9.5" font-weight="700" fill="#D97736" text-anchor="start">out = (pk ^ mask) + nl;   // 7 PTX ops total, 0 branches</text>
+<text x="1118.0" y="401.0" font-family="'Helvetica Neue', Arial, 'Segoe UI', sans-serif" font-size="9.1" font-weight="400" fill="#4D5560" text-anchor="start">Odd b_ps != 0 =&gt; (b_ps ^ 0xFF) + 1 &lt; 256 (ZERO lane carry!).</text>
+<rect x="1092.0" y="440.0" width="476.0" height="152.0" rx="0" ry="0" fill="#F6F7F9" stroke="#AEB7C2" stroke-width="1.0"/>
+<text x="1104.0" y="459.0" font-family="'Helvetica Neue', Arial, 'Segoe UI', sans-serif" font-size="10.4" font-weight="600" fill="#1A1A1A" text-anchor="start">Dual-Ended 32-Bit Lane Slice Disjointness  [Theorem 5]</text>
+<rect x="1108.0" y="474.0" width="444.0" height="36.0" rx="0" ry="0" fill="#FFFFFF" stroke="#1A1A1A" stroke-width="1.1"/>
+<rect x="1108.0" y="474.0" width="186.5" height="36.0" rx="0" ry="0" fill="#EDF6F3" stroke="#2B8A6E" stroke-width="1.2"/>
+<text x="1201.2" y="489.0" font-family="'Consolas', 'Cascadia Mono', 'Courier New', monospace" font-size="9.4" font-weight="700" fill="#2B8A6E" text-anchor="middle">Stream A (nf words)</text>
+<text x="1201.2" y="503.0" font-family="'Consolas', 'Cascadia Mono', 'Courier New', monospace" font-size="9.2" font-weight="600" fill="#1A1A1A" text-anchor="middle">p_fwd++  ---&gt;</text>
+<rect x="1294.5" y="474.0" width="71.0" height="36.0" rx="0" ry="0" fill="url(#hatch-muted)" stroke="#D6DBE2" stroke-width="0.8"/>
+<rect x="1315.0" y="485.0" width="30.0" height="14.0" rx="0" ry="0" fill="#F6F7F9" stroke="none"/>
+<text x="1330.0" y="495.5" font-family="'Consolas', 'Cascadia Mono', 'Courier New', monospace" font-size="8.8" font-weight="600" fill="#4D5560" text-anchor="middle">gap</text>
+<rect x="1365.5" y="474.0" width="186.5" height="36.0" rx="0" ry="0" fill="#EEF4FB" stroke="#3B73B9" stroke-width="1.2"/>
+<text x="1458.8" y="489.0" font-family="'Consolas', 'Cascadia Mono', 'Courier New', monospace" font-size="9.4" font-weight="700" fill="#3B73B9" text-anchor="middle">Stream B (nb words)</text>
+<text x="1458.8" y="503.0" font-family="'Consolas', 'Cascadia Mono', 'Courier New', monospace" font-size="9.2" font-weight="600" fill="#1A1A1A" text-anchor="middle">&lt;---  --p_bwd</text>
+<text x="1108.0" y="524.0" font-family="'Consolas', 'Cascadia Mono', 'Courier New', monospace" font-size="8.8" font-weight="600" fill="#4D5560" text-anchor="start">w_start</text>
+<text x="1294.5" y="524.0" font-family="'Consolas', 'Cascadia Mono', 'Courier New', monospace" font-size="8.6" font-weight="500" fill="#2B8A6E" text-anchor="middle">w_start+nf</text>
+<text x="1365.5" y="524.0" font-family="'Consolas', 'Cascadia Mono', 'Courier New', monospace" font-size="8.6" font-weight="500" fill="#3B73B9" text-anchor="middle">w_end-nb</text>
+<text x="1552.0" y="524.0" font-family="'Consolas', 'Cascadia Mono', 'Courier New', monospace" font-size="8.8" font-weight="600" fill="#4D5560" text-anchor="end">w_end</text>
+<text x="1108.0" y="548.0" font-family="'Consolas', 'Cascadia Mono', 'Courier New', monospace" font-size="9.6" font-weight="600" fill="#1A1A1A" text-anchor="start">Invariant:  nf + nb &lt;= w_end - w_start   ==&gt;   i &lt; j  (strictly disjoint)</text>
+<text x="1108.0" y="567.0" font-family="'Helvetica Neue', Arial, 'Segoe UI', sans-serif" font-size="9.4" font-weight="400" fill="#4D5560" text-anchor="start">Enables 2-way ILP per warp lane with 0 pointer metadata &amp; 0 collision.</text>
+</svg>

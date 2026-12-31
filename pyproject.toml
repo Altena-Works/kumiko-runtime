@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kumiko-runtime"
-version = "1.0.0"
-description = "Kumiko Runtime (krt) v1: Single-GPU Blackwell sm_120 on-the-fly inference runtime for Polar-Coded Lattice Quantization (N=16,384)"
+version = "2.0.0"
+description = "Kumiko Runtime (krt) v2: Cross-GPU hardware-adaptive on-the-fly inference runtime for Polar-Coded Lattice Quantization (N=16,384)"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [

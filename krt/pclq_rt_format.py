@@ -345,6 +345,58 @@ def select_rt_mode(table: dict) -> int:
     return MODE_B_DUALPS
 
 
+def build_reg_lut32_from_fast_w(fast_w: np.ndarray, rt_mode: int) -> np.ndarray:
+    """
+    Build 32-entry 5-bit Warp-Shuffle Register L0-LUT (`uint32[32]`) directly from
+    10-bit `fast_w[1024]` (zero bitstream changes, zero loss).
+    Entry `p5 in 0..31` is populated iff all 32 suffixes under `p5` decode identically
+    with `1 <= len <= 5` and zero escapes (covered by a 1-cycle `__shfl_sync`!).
+    """
+    reg_lut = np.zeros(32, dtype=np.uint32)
+    if rt_mode not in (MODE_A_G2, MODE_A_G3):
+        return reg_lut
+    for p5 in range(32):
+        e = int(fast_w[p5 << 5])
+        if rt_mode == MODE_A_G2:
+            meta = e & 0x7F
+            if 1 <= meta <= 5:
+                reg_lut[p5] = np.uint32(e)
+        else:
+            meta = e & 0xFF
+            if 1 <= meta <= 5:
+                reg_lut[p5] = np.uint32(e)
+    return reg_lut
+
+
+def build_multisym_g2_lut(fast_w: np.ndarray, b_raw: int) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Build Multi-Symbol 2-Pair 10-bit LUT (`fast_w2_val[1024]`, `fast_w2_len[1024]`) for
+    `MODE_A_G2` (`b_raw == 0`) purely from `fast_w[1024]` (0-bitstream-change, 0-loss!).
+    Whenever a 10-bit lookahead `p10` begins with two consecutive escape-free symbols
+    of lengths `l1` and `l2` satisfying `l1 + l2 <= 10`, packs both pairs `(p0 | (p1 << 16))`
+    into `fast_w2_val[p10]` and `l1 + l2` into `fast_w2_len[p10]`.
+    """
+    fw2_val = np.zeros(FAST_SIZE, dtype=np.uint32)
+    fw2_len = np.zeros(FAST_SIZE, dtype=np.uint8)
+    if b_raw != 0:
+        return fw2_val, fw2_len
+    for p10 in range(FAST_SIZE):
+        e1 = int(fast_w[p10])
+        meta1 = e1 & 0x7F
+        if not (1 <= meta1 <= 9):
+            continue
+        rem_bits = FAST_BITS - meta1
+        p10_next = (p10 << meta1) & (FAST_SIZE - 1)
+        e2 = int(fast_w[p10_next])
+        meta2 = e2 & 0x7F
+        if 1 <= meta2 <= rem_bits:
+            w_pair0 = (e1 >> 8) & 0xFFFF
+            w_pair1 = (e2 >> 8) & 0xFFFF
+            fw2_val[p10] = np.uint32(w_pair0 | (w_pair1 << 16))
+            fw2_len[p10] = np.uint8(meta1 + meta2)
+    return fw2_val, fw2_len
+
+
 def build_modal_rt_tables(table: dict, modal_di: int) -> dict:
     """Build single modal projection-wide PCLQ-RT v1 codebook & LUTs from archive table."""
     rt_mode = select_rt_mode(table)

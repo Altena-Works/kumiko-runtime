@@ -1,3 +1,3 @@
-"""Kumiko Runtime (krt) v1 — Dedicated Single-GPU Blackwell sm_120 Inference Runtime for PCLQ (N=16,384)."""
+"""Kumiko Runtime (krt) v2 — Cross-GPU Hardware-Adaptive Speed-of-Light Inference Runtime for PCLQ (N=16,384)."""
 
-__version__ = "1.0.0"
+__version__ = "2.0.0"
