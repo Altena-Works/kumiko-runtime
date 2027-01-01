@@ -548,8 +548,8 @@ class PclqLinear(nn.Module):
         M = x2d.shape[0]
         stream = torch.cuda.current_stream(x.device).cuda_stream
         if M <= self.scratch.max_direct_b and self.in_features <= self.scratch.xq_bat.shape[1]:
-            xq = self.scratch.xq_bat[:M, : self.in_features]
-            xsc = self.scratch.sc_bat[:M, : self.n_kblk]
+            xq = self.scratch.xq_bat.view(-1)[: M * self.in_features].view(M, self.in_features)
+            xsc = self.scratch.sc_bat.view(-1)[: M * self.n_kblk].view(M, self.n_kblk)
         else:
             xq, xsc = self.scratch.get_pf_xq(M, self.in_features, self.blk_k)
         self.lib.launch_pclq_prep_i8_blk_bf16(
@@ -1171,6 +1171,12 @@ class KumikoRuntime:
         self.rate = float(l00_peek.get("rate", 4.0))
         need_bf16 = self.rate >= 5.5
         del l00_peek
+
+        # Rate-aware auto mode selection: ZP4 for <=2.5b, NP4P1 for 3.0..4.5b (compact 4.38b),
+        # and native compact MODE_A_G2 for >=5.0b (avoids 5.0b NP4P1 escape bloat and sets accurate CPS on 6.0/8.0b).
+        if self.weight_mode == "auto":
+            self.fast_zp4 = self.rate <= 2.5
+            self.fast_np4p1 = 2.5 < self.rate <= 4.5
 
         # Resolve LUT backend (explicit or probed/cached autotune; version-tagged for v5 kernels)
         self._tune_key = f"rate_{self.rate:.2f}_{self.weight_mode}_v5"

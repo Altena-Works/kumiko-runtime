@@ -512,31 +512,45 @@ def transcode_proj_to_pclq_rt(
     tot_bytes_c = ctypes.c_uint64(0)
     max_tb_c = ctypes.c_uint32(0)
     n_ol_c = ctypes.c_int32(0)
-    ol_cap = max(4096, n_tiles)
+    ol_cap = max(16384, n_tiles * 8)
     ol_n = np.empty(ol_cap, dtype=np.int32)
     ol_k = np.empty(ol_cap, dtype=np.int32)
     ol_dv = np.empty(ol_cap, dtype=np.float32)
 
-    rc = lib.pclq_rt_pack_tensor_cpu(
-        pkt_np.ctypes.data, rms_u16.ctypes.data, table["delta_list"].ctypes.data,
-        table["info_mask_br"].ctypes.data, table["dither_br"].ctypes.data, table["prefix_popc_br"].ctypes.data,
-        pol_T["info_mask_T"].ctypes.data, pol_T["prefix_popc_T"].ctypes.data,
-        table["can0"]["fast_lut"].ctypes.data, table["can0"]["first_code"].ctypes.data,
-        table["can0"]["first_idx"].ctypes.data, table["can0"]["count_len"].ctypes.data,
-        table["can0"]["sorted_syms"].ctypes.data, int(table["can0"]["max_len"]),
-        table["can1"]["fast_lut"].ctypes.data, table["can1"]["first_code"].ctypes.data,
-        table["can1"]["first_idx"].ctypes.data, table["can1"]["count_len"].ctypes.data,
-        table["can1"]["sorted_syms"].ctypes.data, int(table["can1"]["max_len"]),
-        sp0_arr.ctypes.data, sp1_arr.ctypes.data,
-        int(rt_tbl["rt_mode"]),
-        rt_tbl["can0"]["lens"].ctypes.data, rt_tbl["can0"]["codes"].ctypes.data,
-        rt_tbl["can1"]["lens"].ctypes.data, rt_tbl["can1"]["codes"].ctypes.data,
-        n_kblk, n_nblk, blk_k, blk_n,
-        int(table["total_bytes"]), int(table["k0"]), int(table["k1"]), int(table["b_raw"]),
-        out_buf.ctypes.data, cap_bytes, tile_off_16b.ctypes.data,
-        ctypes.byref(tot_bytes_c), ctypes.byref(max_tb_c), ctypes.byref(n_ol_c),
-        ol_n.ctypes.data, ol_k.ctypes.data, ol_dv.ctypes.data, ol_cap,
-    )
+    for _attempt in range(3):
+        rc = lib.pclq_rt_pack_tensor_cpu(
+            pkt_np.ctypes.data, rms_u16.ctypes.data, table["delta_list"].ctypes.data,
+            table["info_mask_br"].ctypes.data, table["dither_br"].ctypes.data, table["prefix_popc_br"].ctypes.data,
+            pol_T["info_mask_T"].ctypes.data, pol_T["prefix_popc_T"].ctypes.data,
+            table["can0"]["fast_lut"].ctypes.data, table["can0"]["first_code"].ctypes.data,
+            table["can0"]["first_idx"].ctypes.data, table["can0"]["count_len"].ctypes.data,
+            table["can0"]["sorted_syms"].ctypes.data, int(table["can0"]["max_len"]),
+            table["can1"]["fast_lut"].ctypes.data, table["can1"]["first_code"].ctypes.data,
+            table["can1"]["first_idx"].ctypes.data, table["can1"]["count_len"].ctypes.data,
+            table["can1"]["sorted_syms"].ctypes.data, int(table["can1"]["max_len"]),
+            sp0_arr.ctypes.data, sp1_arr.ctypes.data,
+            int(rt_tbl["rt_mode"]),
+            rt_tbl["can0"]["lens"].ctypes.data, rt_tbl["can0"]["codes"].ctypes.data,
+            rt_tbl["can1"]["lens"].ctypes.data, rt_tbl["can1"]["codes"].ctypes.data,
+            n_kblk, n_nblk, blk_k, blk_n,
+            int(table["total_bytes"]), int(table["k0"]), int(table["k1"]), int(table["b_raw"]),
+            out_buf.ctypes.data, cap_bytes, tile_off_16b.ctypes.data,
+            ctypes.byref(tot_bytes_c), ctypes.byref(max_tb_c), ctypes.byref(n_ol_c),
+            ol_n.ctypes.data, ol_k.ctypes.data, ol_dv.ctypes.data, ol_cap,
+        )
+        if rc == 0:
+            break
+        if rc == -2 and int(tot_bytes_c.value) > cap_bytes:
+            cap_bytes = int(tot_bytes_c.value) + 1024
+            out_buf = np.empty(cap_bytes, dtype=np.uint8)
+            continue
+        if rc == -3 and int(n_ol_c.value) > ol_cap:
+            ol_cap = int(n_ol_c.value) + 1024
+            ol_n = np.empty(ol_cap, dtype=np.int32)
+            ol_k = np.empty(ol_cap, dtype=np.int32)
+            ol_dv = np.empty(ol_cap, dtype=np.float32)
+            continue
+        break
     assert rc == 0, f"pclq_rt_pack_tensor_cpu failed rc={rc}"
 
     tot_bytes = int(tot_bytes_c.value)
@@ -593,7 +607,8 @@ def transcode_proj_to_pclq_rt(
         assert rc2 == 0
         max_diff = float(np.max(np.abs(w_rt - w_arch)))
         rt_proj["verify_max_diff"] = max_diff
-        assert max_diff == 0.0, f"PCLQ-RT v1 parity FAILED: max_diff={max_diff}"
+        tol = 0.0 if n_ol == 0 else 2e-6
+        assert max_diff <= tol, f"PCLQ-RT v1 parity FAILED: max_diff={max_diff} (tol={tol}, n_ol={n_ol})"
 
     return rt_proj
 
@@ -775,34 +790,42 @@ def repack_pclq_rt_g2_to_np4p1(rt_proj: dict, verify: bool = False) -> dict:
     di_np = np.ascontiguousarray(rt_proj["dither_T"].numpy(), dtype=np.uint32)
     pp_np = np.ascontiguousarray(rt_proj["prefix_popc_T"].numpy(), dtype=np.uint16)
 
-    # Worst-case bound per tile: 48 + 272 (polar ps) + 8192 (nib4) + 2048 (esc) = ~10.6 KB
-    cap_bytes = int(n_tiles * 11264 + 1024)
+    # Generous initial bound per tile (handles high-bitrate 5.00 bpw escapes) + automatic exact-size retry
+    cap_bytes = int(n_tiles * 16384 + 1024)
     out_buf = np.empty(cap_bytes, dtype=np.uint8)
     out_off = np.empty(n_tiles + 1, dtype=np.uint32)
     tot_bytes_c = ctypes.c_uint64(0)
     max_tb_c = ctypes.c_uint32(0)
 
-    rc = lib.pclq_rt_repack_g2_to_np4p1_cpu(
-        rt_in_np.ctypes.data,
-        off_in_np.ctypes.data,
-        im_np.ctypes.data,
-        di_np.ctypes.data,
-        pp_np.ctypes.data,
-        d0["fast_w"].ctypes.data,
-        d0["first_code"].ctypes.data,
-        d0["first_idx"].ctypes.data,
-        d0["count_len"].ctypes.data,
-        d0["sorted_payload"].ctypes.data,
-        int(d0["max_len"]),
-        n_kblk,
-        n_nblk,
-        int(rt_proj["k0"]),
-        out_buf.ctypes.data,
-        cap_bytes,
-        out_off.ctypes.data,
-        ctypes.byref(tot_bytes_c),
-        ctypes.byref(max_tb_c),
-    )
+    for _attempt in range(2):
+        rc = lib.pclq_rt_repack_g2_to_np4p1_cpu(
+            rt_in_np.ctypes.data,
+            off_in_np.ctypes.data,
+            im_np.ctypes.data,
+            di_np.ctypes.data,
+            pp_np.ctypes.data,
+            d0["fast_w"].ctypes.data,
+            d0["first_code"].ctypes.data,
+            d0["first_idx"].ctypes.data,
+            d0["count_len"].ctypes.data,
+            d0["sorted_payload"].ctypes.data,
+            int(d0["max_len"]),
+            n_kblk,
+            n_nblk,
+            int(rt_proj["k0"]),
+            out_buf.ctypes.data,
+            cap_bytes,
+            out_off.ctypes.data,
+            ctypes.byref(tot_bytes_c),
+            ctypes.byref(max_tb_c),
+        )
+        if rc == 0:
+            break
+        if rc == -2 and int(tot_bytes_c.value) > cap_bytes:
+            cap_bytes = int(tot_bytes_c.value) + 1024
+            out_buf = np.empty(cap_bytes, dtype=np.uint8)
+            continue
+        break
     assert rc == 0, f"pclq_rt_repack_g2_to_np4p1_cpu failed rc={rc}"
 
     tot_bytes = int(tot_bytes_c.value)

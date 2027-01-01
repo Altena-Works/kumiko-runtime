@@ -65,6 +65,10 @@ def rel_l2(a: torch.Tensor, b: torch.Tensor) -> float:
 def default_layer_path(rate_tag: str) -> Path | None:
     if rate_tag == "2p0b":
         cands = [Path(r"D:\models\Muse-Glimmer-1.5-30B-PCLQ-2p0b-L16\layers\L00.pt")]
+    elif rate_tag == "5p0b":
+        cands = [Path(r"D:\models\Muse-Glimmer-1.5-30B-PCLQ-5p0b-L16\layers\L00.pt")]
+    elif rate_tag == "6p0b":
+        cands = [Path(r"D:\models\Muse-Glimmer-1.5-30B-PCLQ-6p0b-L16\layers\L00.pt")]
     else:
         cands = [
             Path(r"D:\models\Muse-Glimmer-1.5-30B-PCLQ-4p0b-L16\layers\L00.pt"),
@@ -420,10 +424,112 @@ def test_mxfp4_sm120a_parity(dev: torch.device, lib: ctypes.CDLL) -> None:
     print(f"  [4/4 MXFP4 sm_120a PARITY] M=256 N=512 K=512 e2m1x2 rel_l2={r:.2e} PASS!", flush=True)
 
 
+@torch.no_grad()
+def test_high_bitrate_5b_6b_engine_parity(
+    l5_path: Path | None, l6_path: Path | None, ctx: dict, dev: torch.device, lib: ctypes.CDLL
+) -> None:
+    prof = ctx["prof"]
+    const_pool: PclqPolarConstPool = ctx["const_pool"]
+    scratch: PclqSharedScratch = ctx["scratch"]
+    st = torch.cuda.current_stream(dev).cuda_stream
+    for tag, lp, exp_braw in (("5.00bpw", l5_path, 0), ("6.00bpw", l6_path, 1)):
+        if lp is None:
+            print(f"  [5/5 HIGH-BITRATE {tag} ENGINE PARITY] Skipped (checkpoint not present).", flush=True)
+            continue
+        ld = torch.load(lp, map_location="cpu", weights_only=False)
+        lins: list[PclqLinear] = []
+        for blk, pn in PROJ_SPECS:
+            rp = transcode_proj_to_pclq_rt(ld["projs"][f"{blk}.{pn}"], verify=False)
+            assert int(rp["b_raw"]) == exp_braw, f"{tag} {blk}.{pn}: expected b_raw={exp_braw}, got {rp['b_raw']}"
+            lins.append(PclqLinear(rp, lib, scratch, const_pool, dev, lut_mode=4, num_sms=prof["num_sms"], ctas_per_sm=12))
+        # Direct PclqLinear M=1 vs M=20 parity (including blk_k=64 mlp.gate_proj & blk_k=128 q_proj)
+        for pi in (0, 5, 7):
+            lin = lins[pi]
+            torch.manual_seed(600 + exp_braw * 10 + pi)
+            x20 = torch.randn((20, lin.in_features), device=dev, dtype=torch.bfloat16) * 0.5
+            y_bat = lin(x20)
+            y_seq = torch.cat([lin(x20[m : m + 1]) for m in range(20)], dim=0)
+            torch.cuda.synchronize(dev)
+            r_lin = rel_l2(y_bat, y_seq)
+            assert r_lin < 5e-3, f"[{tag}] PclqLinear proj[{pi}] M=20 vs M=1 mismatch: rel_l2={r_lin:.3e}"
+        # Full C++ KrtEngine: M=1 sequential vs M=8 spec_step (CUDA Graph) vs multi-chunk M=36 KrtPrefillAsyncPipe!
+        norms_gpu = {k: v.to(dev, torch.bfloat16).contiguous() for k, v in ld["norms"].items()}
+        H = lins[0].in_features
+        vocab = 2048
+        h_ref, kv_ref, lm_ref, fn_ref, _ = _build_tiny_engine(lins, norms_gpu, prof, const_pool, scratch, dev, lib, n_layers=2, vocab=vocab, max_seq=256, max_chunk=64)
+        h_tst, kv_tst, lm_tst, fn_tst, _ = _build_tiny_engine(lins, norms_gpu, prof, const_pool, scratch, dev, lib, n_layers=2, vocab=vocab, max_seq=256, max_chunk=64)
+        lib.krt_engine_set_lut_mode(h_ref, 4, 12)
+        lib.krt_engine_set_lut_mode(h_tst, 4, 12)
+        _keep_alive = (lm_ref, fn_ref, lm_tst, fn_tst)
+        try:
+            torch.manual_seed(800 + exp_braw)
+            embs = torch.randn((80, H), device=dev, dtype=torch.bfloat16) * 0.25
+            lg_seq = torch.empty((vocab,), device=dev, dtype=torch.float32)
+            tok_seq = torch.empty((1,), device=dev, dtype=torch.int32)
+            for p in range(72):
+                kv_ref.set_pos_len_async(p, p + 1)
+                lib.krt_engine_decode_step(
+                    h_ref, embs[p : p + 1].data_ptr(), kv_ref.block_table.data_ptr(),
+                    kv_ref.pos_gpu.data_ptr(), kv_ref.cur_len_gpu.data_ptr(),
+                    lg_seq.data_ptr(), tok_seq.data_ptr(), st,
+                )
+                torch.cuda.synchronize(dev)
+            lg_pf = torch.empty((vocab,), device=dev, dtype=torch.float32)
+            for start in (0, 36):
+                pids = torch.arange(start, start + 36, device=dev, dtype=torch.int32)
+                lib.krt_engine_forward_batch(
+                    h_tst, embs[start : start + 36].data_ptr(), 36,
+                    kv_tst.block_table.data_ptr(), pids.data_ptr(), 0, 0,
+                    start, start, lg_pf.data_ptr(), 1, st,
+                )
+            torch.cuda.synchronize(dev)
+            r_pf = rel_l2(lg_pf, lg_seq)
+            cos_pf = float(torch.nn.functional.cosine_similarity(lg_pf[None], lg_seq[None]).item())
+            assert r_pf < 4.0e-2 and cos_pf > 0.999 and int(lg_pf.argmax()) == int(lg_seq.argmax()), (
+                f"[{tag}] KrtEngine AsyncPF M=72 mismatch: rel_l2={r_pf:.3e}, cos={cos_pf:.6f}, "
+                f"top1={int(lg_pf.argmax())} vs {int(lg_seq.argmax())}"
+            )
+            # Also verify M=8 krt_engine_spec_step under CUDA Graph (exercises stripped hi/lo IGEMM inside spec_step!)
+            ref_sp = []
+            for k in range(8):
+                p = 72 + k
+                kv_ref.set_pos_len_async(p, p + 1)
+                lib.krt_engine_decode_step(
+                    h_ref, embs[p : p + 1].data_ptr(), kv_ref.block_table.data_ptr(),
+                    kv_ref.pos_gpu.data_ptr(), kv_ref.cur_len_gpu.data_ptr(),
+                    lg_seq.data_ptr(), tok_seq.data_ptr(), st,
+                )
+                torch.cuda.synchronize(dev)
+                ref_sp.append(lg_seq.clone())
+            pos_g = torch.arange(72, 80, device=dev, dtype=torch.int32)
+            pref_g = torch.tensor([72], device=dev, dtype=torch.int32)
+            mask_g = torch.tensor([(1 << (k + 1)) - 1 for k in range(8)], device=dev, dtype=torch.int32)
+            lg_sp = torch.empty((8, vocab), device=dev, dtype=torch.float32)
+            toks_sp = torch.empty((8,), device=dev, dtype=torch.int32)
+            lib.krt_engine_spec_step(
+                h_tst, embs[72:80].data_ptr(), 8, kv_tst.block_table.data_ptr(),
+                pos_g.data_ptr(), pref_g.data_ptr(), mask_g.data_ptr(),
+                lg_sp.data_ptr(), toks_sp.data_ptr(), st,
+            )
+            torch.cuda.synchronize(dev)
+            r_sp = max(rel_l2(lg_sp[k], ref_sp[k]) for k in range(8))
+            assert r_sp < 4.0e-2, f"[{tag}] KrtEngine spec_step M=8 mismatch: max_rel_l2={r_sp:.3e}"
+            print(
+                f"  [5/5 HIGH-BITRATE {tag} (b_raw={exp_braw}) ENGINE PARITY] "
+                f"AsyncPF M=72 rel_l2={r_pf:.2e} cos={cos_pf:.6f} | Spec M=8 max_rel_l2={r_sp:.2e} PASS!",
+                flush=True,
+            )
+        finally:
+            lib.krt_engine_destroy(h_ref)
+            lib.krt_engine_destroy(h_tst)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Kumiko Runtime v5 GPU Verification Suite")
     ap.add_argument("--layer-2b", type=Path, default=default_layer_path("2p0b"))
     ap.add_argument("--layer-4b", type=Path, default=default_layer_path("4p0b"))
+    ap.add_argument("--layer-5b", type=Path, default=default_layer_path("5p0b"))
+    ap.add_argument("--layer-6b", type=Path, default=default_layer_path("6p0b"))
     args = ap.parse_args()
 
     dev = torch.device("cuda:0")
@@ -437,6 +543,7 @@ def main() -> None:
     if ctx["ld2"] is not None:
         _verify_tree16_and_async_prefill("ZP4-2.0b", ctx["ld2"], "zp4", ctx, dev, lib)
     test_mxfp4_sm120a_parity(dev, lib)
+    test_high_bitrate_5b_6b_engine_parity(args.layer_5b, args.layer_6b, ctx, dev, lib)
     print("=== ALL krt v5 GPU TESTS PASSED ===", flush=True)
 
 

@@ -403,9 +403,10 @@ static inline void krt_proj_run_multi_fast_mbatch(
 
 static inline int krt_calc_strip_nb(const KrtEngine* eng, const KrtProjDesc& p) {
     const int blk_n = 16384 / p.blk_k;
-    const size_t blk_elems = (size_t)blk_n * (size_t)p.K;
-    const size_t cap = (eng->w_unpack_cap_elems > 0u) ? eng->w_unpack_cap_elems : ((size_t)p.n_nblk * blk_elems);
-    int snb = (int)(cap / max((size_t)1u, blk_elems));
+    const size_t bytes_per_elem = (p.rt_mode == 0 && p.b_raw > 0) ? 2u : 1u;
+    const size_t blk_bytes = (size_t)blk_n * (size_t)p.K * bytes_per_elem;
+    const size_t cap = (eng->w_unpack_cap_elems > 0u) ? eng->w_unpack_cap_elems : ((size_t)p.n_nblk * blk_bytes);
+    int snb = (int)(cap / max((size_t)1u, blk_bytes));
     if (snb < 1) snb = 1;
     return min(snb, p.n_nblk);
 }
@@ -436,11 +437,11 @@ static inline void krt_proj_unpack_strip_to_buf(
         if (p.blk_k == 128) KRT_DISPATCH_UNPACK_STRIP(0, 128, 0, 0, 0, nb_start);
         else                KRT_DISPATCH_UNPACK_STRIP(0,  64, 0, 0, 0, nb_start);
     } else if (p.rt_mode == 0 && p.b_raw == 1) {
-        if (p.blk_k == 128) KRT_DISPATCH_UNPACK_STRIP(0, 128, 1, 0, 0, nb_start);
-        else                KRT_DISPATCH_UNPACK_STRIP(0,  64, 1, 0, 0, nb_start);
+        if (p.blk_k == 128) KRT_DISPATCH_UNPACK_BRAW_HILO_STRIP(128, 1, nb_start);
+        else                KRT_DISPATCH_UNPACK_BRAW_HILO_STRIP(64,  1, nb_start);
     } else if (p.rt_mode == 0 && p.b_raw == 3) {
-        if (p.blk_k == 128) KRT_DISPATCH_UNPACK_STRIP(0, 128, 3, 0, 0, nb_start);
-        else                KRT_DISPATCH_UNPACK_STRIP(0,  64, 3, 0, 0, nb_start);
+        if (p.blk_k == 128) KRT_DISPATCH_UNPACK_BRAW_HILO_STRIP(128, 3, nb_start);
+        else                KRT_DISPATCH_UNPACK_BRAW_HILO_STRIP(64,  3, nb_start);
     } else if (p.rt_mode == 1) {
         if (p.blk_k == 128) KRT_DISPATCH_UNPACK_STRIP(1, 128, 0, 0, 0, nb_start);
         else                KRT_DISPATCH_UNPACK_STRIP(1,  64, 0, 0, 0, nb_start);
@@ -461,6 +462,20 @@ static inline void krt_proj_igemm_strip_from_buf(
     (void)eng;
     const float* sv_s = p.sv + n_start;
     __nv_bfloat16* y_s = y_out + n_start;
+    if (p.rt_mode == 0 && p.b_raw > 0) {
+        const int32_t* w_hi = (const int32_t*)w_in;
+        const int32_t* w_lo = (const int32_t*)((const int8_t*)w_in + (size_t)n_strip * (size_t)p.K);
+        const int hi_shift  = 8 << p.b_raw;
+        dim3 grid((n_strip + 63) / 64, (M + 127) / 128, 1);
+        if (p.blk_k == 128) {
+            k_krt_igemm_v4_hilo_128x64_k64<128><<<grid, 256, 0, st>>>(
+                (const int32_t*)xq, w_hi, w_lo, xsc, tile_scales, sv_s, y_s, hi_shift, M, n_strip, p.K, p.N);
+        } else {
+            k_krt_igemm_v4_hilo_128x64_k64<64><<<grid, 256, 0, st>>>(
+                (const int32_t*)xq, w_hi, w_lo, xsc, tile_scales, sv_s, y_s, hi_shift, M, n_strip, p.K, p.N);
+        }
+        return;
+    }
     if (M <= 1536) {
         dim3 grid((n_strip + 63) / 64, (M + 127) / 128, 1);
         if (p.blk_k == 128) {
@@ -825,10 +840,10 @@ KRT_EXPORT void* krt_engine_create(const KrtEngineConfig* cfg_in, int max_m) {
     // to eliminate multi-strip A-reload overhead; 32 MiB L2-resident strip on tight 16 GB WDDM GPUs (~101 MiB saved!).
     size_t free_vram = 0u, total_vram = 0u;
     const bool got_mem = (cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess);
-    const size_t min_strip_elems = (size_t)256u * max_k;
+    const size_t min_strip_elems = (size_t)512u * max_k;
     const bool tight_wddm = (eng->prof.vram_tier == 1) && got_mem && (free_vram <= (size_t)2560u * 1024u * 1024u);
     const size_t l2_strip_target = tight_wddm ? ((size_t)32u * 1024u * 1024u) : max_w_elems;
-    const size_t w_unpack_elems  = min(max_w_elems, max(min_strip_elems, l2_strip_target));
+    const size_t w_unpack_elems  = max(min_strip_elems, min(max_w_elems, l2_strip_target));
     eng->w_unpack_cap_elems = w_unpack_elems;
     cudaMalloc(&eng->d_sk_partials, sk_elems * sizeof(float));
     cudaMalloc(&eng->d_sk_done,     (size_t)2 * max_nb * sizeof(int32_t));

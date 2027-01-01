@@ -369,7 +369,7 @@ Official Kumiko Runtime vector logos are bundled under [`docs/assets/logo/`](doc
 ## Paper & Citation
 
 - **PCLQ v1.0 Preprint (EN / JA + Lean 4 proofs & evaluation artifacts):** [Altena-Works/research — `pclq/`](https://github.com/Altena-Works/research/tree/main/pclq)
-- **Quantized 30B Reference Checkpoints (`4.00 bpw` & `2.00 bpw`, $L=16$):** [4ltena/Muse-Glimmer-1.5-30B-PCLQ](https://huggingface.co/4ltena/Muse-Glimmer-1.5-30B-PCLQ)
+- **Quantized 30B Reference Checkpoints (`2.00 / 4.00 / 5.00 / 6.00 bpw`, $L=16$):** [4ltena/Muse-Glimmer-1.5-30B-PCLQ](https://huggingface.co/4ltena/Muse-Glimmer-1.5-30B-PCLQ)
 - **Citation Metadata:** See [`CITATION.cff`](CITATION.cff) or use GitHub's **Cite this repository** button.
 
 ---
