@@ -39,7 +39,7 @@ def main() -> None:
     ap.add_argument("--speculative", type=str, default="none", choices=["none", "ngram"])
     ap.add_argument("--sparse-kv-topk", type=int, default=0)
     ap.add_argument("--max-new-tokens", type=int, default=128)
-    ap.add_argument("--max-seq", type=int, default=32768)
+    ap.add_argument("--max-seq", type=int, default=0, help="Max KV sequence length (0 = auto-size up to 32768 within safe GPU VRAM headroom)")
     ap.add_argument("--out-json", type=Path, default=None)
     args = ap.parse_args()
 

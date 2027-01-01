@@ -100,7 +100,8 @@ class PagedKvCache:
         self.block_table = torch.arange(self.max_pages, device=dev, dtype=torch.int32)
         # Single 2-int GPU buffer + 32-slot pinned host ring for race-free 8B async pos/len updates!
         self.pos_len_gpu = torch.tensor([0, 1], device=dev, dtype=torch.int32)
-        self.pos_len_ring = torch.zeros((32, 2), dtype=torch.int32).pin_memory()
+        pos_ring = torch.zeros((32, 2), dtype=torch.int32)
+        self.pos_len_ring = pos_ring.pin_memory() if dev.type == "cuda" else pos_ring
         self._pos_ring_idx = 0
         self.pos_gpu = self.pos_len_gpu[0:1]
         self.cur_len_gpu = self.pos_len_gpu[1:2]
@@ -124,6 +125,76 @@ class PagedKvCache:
                 if t is not None:
                     tot += t.numel() * t.element_size()
         return tot
+
+    @staticmethod
+    def bytes_per_page(
+        n_layers: int,
+        n_kv_heads: int,
+        head_dim: int,
+        kv_dtype: str = "fp8",
+        enable_sparse_meta: bool = False,
+    ) -> int:
+        if kv_dtype not in KV_DTYPE_MAP:
+            raise ValueError(f"Unsupported kv_dtype={kv_dtype!r}; expected one of {sorted(KV_DTYPE_MAP)}")
+        dtype_id = KV_DTYPE_MAP[kv_dtype]
+        per_layer = 0
+        if dtype_id == KV_BF16:
+            per_layer += 2 * n_kv_heads * KRT_PAGE_SIZE * head_dim * 2
+        elif dtype_id in (KV_FP8, KV_INT8):
+            per_layer += 2 * n_kv_heads * KRT_PAGE_SIZE * head_dim * 1
+            per_layer += 2 * n_kv_heads * KRT_PAGE_SIZE * 2
+        else:
+            assert head_dim % 32 == 0
+            n_grp = head_dim // 32
+            per_layer += 2 * n_kv_heads * KRT_PAGE_SIZE * (head_dim // 2) * 1
+            per_layer += 2 * n_kv_heads * KRT_PAGE_SIZE * n_grp * 2 * 2
+        if enable_sparse_meta:
+            per_layer += n_kv_heads * head_dim * 2
+            per_layer += n_kv_heads * 6 * 4
+        return int(n_layers) * per_layer
+
+    @classmethod
+    def estimate_vram_bytes(
+        cls,
+        n_layers: int,
+        n_kv_heads: int,
+        max_seq: int,
+        head_dim: int,
+        kv_dtype: str = "fp8",
+        enable_sparse_meta: bool = False,
+    ) -> int:
+        max_pages = (int(max_seq) + KRT_PAGE_SIZE - 1) // KRT_PAGE_SIZE
+        return max_pages * cls.bytes_per_page(
+            n_layers=n_layers,
+            n_kv_heads=n_kv_heads,
+            head_dim=head_dim,
+            kv_dtype=kv_dtype,
+            enable_sparse_meta=enable_sparse_meta,
+        )
+
+    @classmethod
+    def max_seq_for_vram_budget(
+        cls,
+        budget_bytes: int,
+        n_layers: int,
+        n_kv_heads: int,
+        head_dim: int,
+        kv_dtype: str = "fp8",
+        enable_sparse_meta: bool = False,
+        min_seq: int = 128,
+    ) -> int:
+        bpp = cls.bytes_per_page(
+            n_layers=n_layers,
+            n_kv_heads=n_kv_heads,
+            head_dim=head_dim,
+            kv_dtype=kv_dtype,
+            enable_sparse_meta=enable_sparse_meta,
+        )
+        if bpp <= 0 or budget_bytes <= 0:
+            return max(KRT_PAGE_SIZE, (int(min_seq) // KRT_PAGE_SIZE) * KRT_PAGE_SIZE)
+        pages = int(budget_bytes) // bpp
+        min_pages = max(1, (int(min_seq) + KRT_PAGE_SIZE - 1) // KRT_PAGE_SIZE)
+        return max(min_pages, pages) * KRT_PAGE_SIZE
 
     def make_layer_desc(self, layer_idx: int) -> KrtLayerKvDescC:
         ks = self.k_scales[layer_idx]

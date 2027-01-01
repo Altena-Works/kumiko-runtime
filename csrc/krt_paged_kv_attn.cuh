@@ -753,8 +753,10 @@ k_krt_gqa_paged_tree_split(
             #pragma unroll
             for (int i = 0; i < D_PER_LANE; ++i) {
                 int d = i * 32 + lane;
-                k_val[i] = krt_kv_load_elem<KV_DTYPE>(kv.k_pool, kv.k_scales, pp, kvh, sl, d, n_kv_heads, HEAD_DIM);
-                v_val[i] = krt_kv_load_elem<KV_DTYPE>(kv.v_pool, kv.v_scales, pp, kvh, sl, d, n_kv_heads, HEAD_DIM);
+                // Match k_krt_gqa_paged_flash_decode_split's __half SMEM dequantization so
+                // speculative verification matches M=1 decode without FP16-vs-FP32 KV drift.
+                k_val[i] = __half2float(__float2half_rn(krt_kv_load_elem<KV_DTYPE>(kv.k_pool, kv.k_scales, pp, kvh, sl, d, n_kv_heads, HEAD_DIM)));
+                v_val[i] = __half2float(__float2half_rn(krt_kv_load_elem<KV_DTYPE>(kv.v_pool, kv.v_scales, pp, kvh, sl, d, n_kv_heads, HEAD_DIM)));
             }
             for (int qi = 0; qi < q_cnt; ++qi) {
                 float dot = 0.0f;

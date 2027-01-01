@@ -282,6 +282,7 @@ class PclqOpenAIEngine:
         self.halo_session = self.rt.create_halo_session() if self.is_halo_mode else None
         self.kv_cache = None if self.is_halo_mode else self.rt.create_kv_cache(max_seq=self.max_seq)
         if self.kv_cache is not None:
+            self.max_seq = self.kv_cache.max_seq
             self.rt.bind_kv_cache(self.kv_cache)
 
         self.emb_buf = torch.zeros((1, self.text_cfg.hidden_size), device=self.dev, dtype=torch.bfloat16)
@@ -494,6 +495,8 @@ class PclqOpenAIEngine:
                 lim = min(len(self.cached_ids), n_prompt - 1)
                 while lcp < lim and self.cached_ids[lcp] == prompt_ids[lcp]:
                     lcp += 1
+                if lcp == 0 and self.drafter is not None:
+                    self.drafter.reset()
 
                 t_pf0 = time.perf_counter()
                 pos = lcp
@@ -696,6 +699,8 @@ class PclqOpenAIEngine:
             self._last_ingested_turns = 0
             if self.kv_cache is not None:
                 self.kv_cache.reset()
+            if self.drafter is not None:
+                self.drafter.reset()
             if self.halo_session is not None:
                 self.halo_session.reset()
             self._stats_n_req = 0
@@ -848,7 +853,7 @@ def main() -> None:
     ap.add_argument("--model-id", type=str, default="pclq-model")
     ap.add_argument("--host", type=str, default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8000)
-    ap.add_argument("--max-seq", type=int, default=32768)
+    ap.add_argument("--max-seq", type=int, default=0, help="Max KV sequence length (0 = auto-size up to 32768 within safe GPU VRAM headroom)")
     ap.add_argument("--prefill-chunk", type=int, default=1024)
     ap.add_argument("--kv-dtype", type=str, default="fp8", choices=["bf16", "fp8", "int8", "q4"])
     ap.add_argument("--lm-head-dtype", type=str, default="q4", choices=["q4", "int8"])

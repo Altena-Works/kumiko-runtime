@@ -1229,8 +1229,14 @@ class KumikoRuntime:
         self._engine_handle: int | None = None
         self._build_cpp_engine()
 
-        self._spec_graphs: dict[tuple[int, int, int], torch.cuda.CUDAGraph] = {}
+        self._spec_graphs: dict[tuple[int, int, int, int], torch.cuda.CUDAGraph] = {}
+        self._kv_bind_gen: int = 0
+        self._bound_kv_sig: tuple[int, ...] | None = None
         self._spec_emb_buf: torch.Tensor | None = None
+        self._spec_emb_host: torch.Tensor | None = None
+        self._spec_meta_gpu: torch.Tensor | None = None
+        self._spec_meta_ring: torch.Tensor | None = None
+        self._spec_meta_ring_idx: int = 0
         self._spec_pos_gpu: torch.Tensor | None = None
         self._spec_prefix_gpu: torch.Tensor | None = None
         self._spec_mask_gpu: torch.Tensor | None = None
@@ -1326,8 +1332,27 @@ class KumikoRuntime:
                 rc_ps = self.lib.krt_engine_set_ps_fast_table(self._engine_handle, int(blk_k), tbl_gpu.data_ptr())
                 assert rc_ps == 0
 
+    @staticmethod
+    def _kv_cache_signature(kv_cache: PagedKvCache) -> tuple[int, ...]:
+        """Lightweight raw-pointer fingerprint of a `PagedKvCache` (holds no strong tensor refs)."""
+        sig: list[int] = [kv_cache.block_table.data_ptr(), kv_cache.max_pages, kv_cache.kv_dtype_id]
+        for kp, vp in zip(kv_cache.k_pools, kv_cache.v_pools):
+            sig.append(kp.data_ptr())
+            sig.append(vp.data_ptr())
+        for ks, vs in zip(kv_cache.k_scales, kv_cache.v_scales):
+            sig.append(ks.data_ptr() if ks is not None else 0)
+            sig.append(vs.data_ptr() if vs is not None else 0)
+        return tuple(sig)
+
+    def _invalidate_spec_graphs(self) -> None:
+        """Drop captured speculative CUDA Graphs whenever KV pool bindings change."""
+        if getattr(self, "_spec_graphs", None):
+            self._spec_graphs.clear()
+        self._kv_bind_gen = int(getattr(self, "_kv_bind_gen", 0)) + 1
+
     def bind_kv_cache(self, kv_cache: PagedKvCache) -> None:
         """Bind a `PagedKvCache` and all layer weight descriptors onto the C++ Layer Engine."""
+        self._invalidate_spec_graphs()
         tc = self.text_cfg
         for li in range(tc.num_hidden_layers):
             ld = KrtLayerDescC()
@@ -1352,6 +1377,7 @@ class KumikoRuntime:
             self.lib.krt_engine_set_swa_ring_cap(self._engine_handle, 0)
         if hasattr(self.lib, "krt_engine_set_v3_taps"):
             self.lib.krt_engine_set_v3_taps(self._engine_handle, -1, -1)
+        self._bound_kv_sig = self._kv_cache_signature(kv_cache)
 
         # Pin active scratch / first KV layer in Persisting L2 when supported (capped at 50% L2, Normal missProp)
         if self.profile["max_persisting_l2"] > 0:
@@ -1363,6 +1389,8 @@ class KumikoRuntime:
 
     def bind_halo_desk(self, desk: HaloWorkingDeskKvCache) -> None:
         """Bind a Strict O(1) `HaloWorkingDeskKvCache` (Global Halo + SWA Ring) onto the C++ Layer Engine."""
+        self._invalidate_spec_graphs()
+        self._bound_kv_sig = None
         tc = self.text_cfg
         for li in range(tc.num_hidden_layers):
             ld = KrtLayerDescC()
@@ -1423,11 +1451,110 @@ class KumikoRuntime:
             enable_tier4_index=self.enable_tier4_index,
         )
 
-    def create_kv_cache(self, max_seq: int) -> PagedKvCache:
-        return PagedKvCache(
+    def estimate_kv_cache_bytes(self, max_seq: int) -> int:
+        return PagedKvCache.estimate_vram_bytes(
             n_layers=self.text_cfg.num_hidden_layers,
             n_kv_heads=self.text_cfg.num_key_value_heads,
             max_seq=max_seq,
+            head_dim=self.text_cfg.head_dim,
+            kv_dtype=self.kv_dtype,
+            enable_sparse_meta=(self.sparse_kv_topk_pages > 0),
+        )
+
+    def recommended_max_seq(
+        self,
+        cap_max_seq: int = 32768,
+        headroom_mb: int | None = None,
+        min_seq: int = 128,
+    ) -> tuple[int, int, int]:
+        """
+        Estimate the largest page-aligned `max_seq` (<= `cap_max_seq`) that fits in currently
+        available GPU VRAM without triggering OS shared-memory spillover (e.g. Windows WDDM stalls).
+        Returns `(safe_max_seq, avail_for_kv_bytes, free_vram_bytes)`.
+        """
+        if headroom_mb is None:
+            # On Windows WDDM, cuMemGetInfo already subtracts the OS/display budget;
+            # reserve 256 MiB for CUDA-Graph capture, logits, prefill scratch, and allocator
+            # fragmentation (512 MiB on Linux) to avoid WDDM shared-memory spillover stalls.
+            headroom_mb = 256 if sys.platform == "win32" else 512
+        cached_free_b = max(0, int(torch.cuda.memory_reserved(self.dev)) - int(torch.cuda.memory_allocated(self.dev)))
+        if cached_free_b >= 64 * 1024 * 1024:
+            torch.cuda.empty_cache()
+            cached_free_b = max(0, int(torch.cuda.memory_reserved(self.dev)) - int(torch.cuda.memory_allocated(self.dev)))
+        free_b, _ = torch.cuda.mem_get_info(self.dev)
+        # Only credit half of PyTorch's remaining reserved-but-unallocated cache, since fragmented
+        # segments cannot always absorb 2 * n_layers new KV tensors without fresh OS allocs.
+        effective_free_b = int(free_b) + (cached_free_b // 2)
+        budget_b = max(0, effective_free_b - int(headroom_mb) * 1024 * 1024)
+        safe_seq = PagedKvCache.max_seq_for_vram_budget(
+            budget_bytes=budget_b,
+            n_layers=self.text_cfg.num_hidden_layers,
+            n_kv_heads=self.text_cfg.num_key_value_heads,
+            head_dim=self.text_cfg.head_dim,
+            kv_dtype=self.kv_dtype,
+            enable_sparse_meta=(self.sparse_kv_topk_pages > 0),
+            min_seq=min_seq,
+        )
+        if cap_max_seq > 0:
+            safe_seq = min(int(cap_max_seq), safe_seq)
+        return safe_seq, budget_b, effective_free_b
+
+    def create_kv_cache(self, max_seq: int = 0, *, auto_clamp: bool = False, min_seq: int = 128) -> PagedKvCache:
+        """
+        Allocate a `PagedKvCache`. Pass `max_seq <= 0` to auto-size up to 32768 within available
+        GPU VRAM headroom. Explicit `max_seq > 0` values that exceed safe headroom emit a warning
+        (or clamp when `auto_clamp=True`) to help avoid Windows WDDM shared-memory spillover stalls.
+        """
+        req_seq = int(max_seq)
+        min_seq_aligned = max(128, ((int(min_seq) + 15) // 16) * 16)
+        if self.dev.type == "cuda":
+            if req_seq <= 0:
+                safe_seq, budget_b, free_b = self.recommended_max_seq(
+                    cap_max_seq=max(32768, min_seq_aligned),
+                    min_seq=min_seq_aligned,
+                )
+                need_b = self.estimate_kv_cache_bytes(safe_seq)
+                if need_b > budget_b:
+                    print(
+                        f"[krt WARN] Auto-sized --max-seq={safe_seq} ({need_b / (1024**2):.0f} MiB KV) exceeds "
+                        f"safe VRAM headroom ({budget_b / (1024**2):.0f} MiB of {free_b / (1024**2):.0f} MiB free); "
+                        f"consider --kv-dtype q4 or --weight-mode g2 to prevent WDDM/shared-memory spillover.",
+                        flush=True,
+                    )
+                elif safe_seq < 32768:
+                    print(
+                        f"[krt INFO] Auto-sized --max-seq={safe_seq} for kv={self.kv_dtype} "
+                        f"(free VRAM={free_b / (1024**2):.0f} MiB, safe KV budget={budget_b / (1024**2):.0f} MiB).",
+                        flush=True,
+                    )
+                req_seq = safe_seq
+            else:
+                need_b = self.estimate_kv_cache_bytes(req_seq)
+                safe_seq, budget_b, free_b = self.recommended_max_seq(cap_max_seq=req_seq, min_seq=min_seq_aligned)
+                if need_b > budget_b:
+                    if auto_clamp:
+                        print(
+                            f"[krt WARN] Requested max_seq={req_seq} ({need_b / (1024**2):.0f} MiB KV) exceeds "
+                            f"safe VRAM headroom ({budget_b / (1024**2):.0f} MiB of {free_b / (1024**2):.0f} MiB free); "
+                            f"clamping max_seq -> {safe_seq} to prevent WDDM/shared-memory spillover.",
+                            flush=True,
+                        )
+                        req_seq = safe_seq
+                    else:
+                        print(
+                            f"[krt WARN] Requested max_seq={req_seq} requires {need_b / (1024**2):.0f} MiB KV, "
+                            f"exceeding safe VRAM headroom ({budget_b / (1024**2):.0f} MiB of {free_b / (1024**2):.0f} MiB free). "
+                            f"This may trigger Windows WDDM shared-memory spillover / severe stalls; "
+                            f"consider --max-seq {safe_seq}, --kv-dtype q4, or --weight-mode g2.",
+                            flush=True,
+                        )
+        elif req_seq <= 0:
+            req_seq = max(4096, min_seq_aligned)
+
+        return PagedKvCache(
+            n_layers=self.text_cfg.num_hidden_layers,
+            n_kv_heads=self.text_cfg.num_key_value_heads,
+            max_seq=req_seq,
             head_dim=self.text_cfg.head_dim,
             dev=self.dev,
             kv_dtype=self.kv_dtype,
@@ -1452,6 +1579,11 @@ class KumikoRuntime:
         self, chunk_ids: list[int], start_pos: int, kv_cache: PagedKvCache, out_logits: torch.Tensor
     ) -> torch.Tensor:
         m = len(chunk_ids)
+        if start_pos + m > kv_cache.max_seq:
+            raise ValueError(
+                f"prefill_chunk range [{start_pos}, {start_pos + m}) exceeds kv_cache.max_seq={kv_cache.max_seq}; "
+                f"increase --max-seq (or pass --max-seq 0 for auto-sizing)."
+            )
         emb = torch.empty((m, self.text_cfg.hidden_size), device=self.dev, dtype=torch.bfloat16)
         self.fetch_embed_async(chunk_ids, emb)
         pos_ids = torch.arange(start_pos, start_pos + m, device=self.dev, dtype=torch.int32)
@@ -1467,9 +1599,18 @@ class KumikoRuntime:
     def _ensure_spec_buffers(self) -> None:
         if self._spec_emb_buf is None:
             self._spec_emb_buf = torch.zeros((8, self.text_cfg.hidden_size), device=self.dev, dtype=torch.bfloat16)
-            self._spec_pos_gpu = torch.zeros((8,), device=self.dev, dtype=torch.int32)
-            self._spec_prefix_gpu = torch.zeros((1,), device=self.dev, dtype=torch.int32)
-            self._spec_mask_gpu = torch.zeros((8,), device=self.dev, dtype=torch.int32)
+            if not self.embed_on_gpu:
+                self._spec_emb_host = torch.zeros((8, 8, self.text_cfg.hidden_size), dtype=torch.bfloat16).pin_memory()
+            # Contiguous 9-int GPU buffer + 32-slot pinned host ring: [prefix_len, pos_0..pos_7]
+            self._spec_meta_gpu = torch.zeros((9,), device=self.dev, dtype=torch.int32)
+            self._spec_meta_ring = torch.zeros((32, 9), dtype=torch.int32).pin_memory()
+            self._spec_meta_ring_idx = 0
+            self._spec_prefix_gpu = self._spec_meta_gpu[0:1]
+            self._spec_pos_gpu = self._spec_meta_gpu[1:9]
+            # Chain tree mask [(1 << (i+1)) - 1] is invariant for all M <= 8
+            self._spec_mask_gpu = torch.tensor(
+                [(1 << (i + 1)) - 1 for i in range(8)], device=self.dev, dtype=torch.int32
+            )
             self._spec_toks_gpu = torch.zeros((8,), device=self.dev, dtype=torch.int32)
 
     @torch.no_grad()
@@ -1493,18 +1634,34 @@ class KumikoRuntime:
             lg = self.verify_spec_chain(cur_tok, draft_ids, cur_pos, kv_cache, out_logits_m)
             return lg.argmax(dim=-1).tolist() if greedy else lg
 
+        # Ensure the C++ engine and graph cache match the exact bound KV pool pointers!
+        kv_sig = self._kv_cache_signature(kv_cache)
+        if getattr(self, "_bound_kv_sig", None) != kv_sig:
+            self.bind_kv_cache(kv_cache)
+
         self._ensure_spec_buffers()
         assert self._spec_emb_buf is not None and self._spec_pos_gpu is not None
         assert self._spec_prefix_gpu is not None and self._spec_mask_gpu is not None and self._spec_toks_gpu is not None
+        assert self._spec_meta_gpu is not None and self._spec_meta_ring is not None
 
-        self.fetch_embed_async(toks, self._spec_emb_buf[:m])
-        self._spec_prefix_gpu.fill_(int(cur_pos))
-        pos_cpu = torch.arange(cur_pos, cur_pos + m, dtype=torch.int32)
-        self._spec_pos_gpu[:m].copy_(pos_cpu, non_blocking=True)
-        mask_cpu = torch.tensor([(1 << (i + 1)) - 1 for i in range(m)], dtype=torch.int32)
-        self._spec_mask_gpu[:m].copy_(mask_cpu, non_blocking=True)
+        slot = self._spec_meta_ring_idx
+        self._spec_meta_ring_idx = (slot + 1) & 31
+        if self.embed_on_gpu:
+            self.fetch_embed_async(toks, self._spec_emb_buf[:m])
+        else:
+            assert self._spec_emb_host is not None
+            emb_host_slot = self._spec_emb_host[slot & 7]
+            for i, tid in enumerate(toks):
+                emb_host_slot[i].copy_(self.embed_w[tid])
+            self._spec_emb_buf[:m].copy_(emb_host_slot[:m], non_blocking=True)
 
-        gkey = (kv_cache.block_table.data_ptr(), out_logits_m.data_ptr(), m)
+        meta_row = self._spec_meta_ring[slot]
+        meta_row[0] = int(cur_pos)
+        for i in range(m):
+            meta_row[1 + i] = int(cur_pos) + i
+        self._spec_meta_gpu[: 1 + m].copy_(meta_row[: 1 + m], non_blocking=True)
+
+        gkey = (self._kv_bind_gen, kv_cache.block_table.data_ptr(), out_logits_m.data_ptr(), m)
         if self.use_cuda_graph:
             if gkey not in self._spec_graphs:
                 if len(self._spec_graphs) >= 16:
@@ -1592,101 +1749,116 @@ class KumikoRuntime:
             return self.generate_greedy_halo(prompt_ids, max_new_tokens=max_new_tokens)
 
         t_start = time.perf_counter()
-        kv_cache = self.create_kv_cache(max_seq=max_seq)
+        if drafter is not None and hasattr(drafter, "reset"):
+            drafter.reset()
+        min_needed_seq = len(prompt_ids) + max(int(max_new_tokens), 1) + 1
+        kv_cache = self.create_kv_cache(max_seq=max_seq, min_seq=min_needed_seq)
+        eff_max_seq = kv_cache.max_seq
+        if len(prompt_ids) >= eff_max_seq:
+            raise ValueError(
+                f"Prompt length ({len(prompt_ids)}) >= kv_cache.max_seq ({eff_max_seq}); "
+                f"increase --max-seq (or pass --max-seq 0 for auto-sizing)."
+            )
         self.bind_kv_cache(kv_cache)
 
-        t_pf0 = time.perf_counter()
-        n_prompt = len(prompt_ids)
-        out_logits = torch.empty((self.text_cfg.vocab_size,), device=self.dev, dtype=torch.float32)
-        pos = 0
-        while pos < n_prompt:
-            end = min(pos + self.max_prefill_chunk, n_prompt)
-            self.prefill_chunk(prompt_ids[pos:end], pos, kv_cache, out_logits)
-            pos = end
-        torch.cuda.synchronize(self.dev)
-        dt_pf = time.perf_counter() - t_pf0
-
-        next_tok = int(out_logits.argmax().item())
-        gen = [next_tok]
-        full_ctx = list(prompt_ids) + [next_tok]
-
-        emb_buf = torch.zeros((1, self.text_cfg.hidden_size), device=self.dev, dtype=torch.bfloat16)
-        out_tok_gpu = torch.zeros((1,), device=self.dev, dtype=torch.int32)
-        spec_logits = torch.empty((max_draft + 1, self.text_cfg.vocab_size), device=self.dev, dtype=torch.float32) if drafter is not None else None
-
-        def _dec_step_c():
-            st = torch.cuda.current_stream(self.dev).cuda_stream
-            self.lib.krt_engine_decode_step(
-                self._engine_handle, emb_buf.data_ptr(),
-                kv_cache.block_table.data_ptr(), kv_cache.pos_gpu.data_ptr(), kv_cache.cur_len_gpu.data_ptr(),
-                out_logits.data_ptr(), out_tok_gpu.data_ptr(), st,
-            )
-
-        graph = None
-        if self.use_cuda_graph:
-            kv_cache.pos_gpu.fill_(n_prompt)
-            kv_cache.cur_len_gpu.fill_(n_prompt + 1)
-            self.fetch_embed_async(next_tok, emb_buf)
-            s = torch.cuda.Stream(device=self.dev)
-            s.wait_stream(torch.cuda.current_stream(self.dev))
-            with torch.cuda.stream(s):
-                _dec_step_c()
-                _dec_step_c()
-            torch.cuda.current_stream(self.dev).wait_stream(s)
+        try:
+            t_pf0 = time.perf_counter()
+            n_prompt = len(prompt_ids)
+            out_logits = torch.empty((self.text_cfg.vocab_size,), device=self.dev, dtype=torch.float32)
+            pos = 0
+            while pos < n_prompt:
+                end = min(pos + self.max_prefill_chunk, n_prompt)
+                self.prefill_chunk(prompt_ids[pos:end], pos, kv_cache, out_logits)
+                pos = end
             torch.cuda.synchronize(self.dev)
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
-                _dec_step_c()
-            torch.cuda.synchronize(self.dev)
+            dt_pf = time.perf_counter() - t_pf0
 
-        t_dec0 = time.perf_counter()
-        cur_pos = n_prompt
-        spec_steps = 0
-        spec_accepted = 0
-        while len(gen) < max_new_tokens:
-            if next_tok in self.eos_ids or cur_pos >= max_seq - 1:
-                break
-            draft = drafter.propose(full_ctx, max_draft=min(max_draft, max_seq - cur_pos - 2, max_new_tokens - len(gen))) if drafter is not None else []
-            if draft and spec_logits is not None:
-                preds_m = self.verify_spec_chain_graph(next_tok, draft, cur_pos, kv_cache, spec_logits, greedy=True)
-                new_toks, n_acc = verify_draft_chain_greedy_from_preds(preds_m, draft)
-                spec_steps += 1
-                spec_accepted += n_acc
-                for t in new_toks:
-                    gen.append(t)
-                    full_ctx.append(t)
-                    cur_pos += 1
-                    next_tok = t
-                    if t in self.eos_ids or len(gen) >= max_new_tokens or cur_pos >= max_seq - 1:
-                        break
-            else:
+            next_tok = int(out_logits.argmax().item())
+            gen = [next_tok]
+            full_ctx = list(prompt_ids) + [next_tok]
+
+            emb_buf = torch.zeros((1, self.text_cfg.hidden_size), device=self.dev, dtype=torch.bfloat16)
+            out_tok_gpu = torch.zeros((1,), device=self.dev, dtype=torch.int32)
+            spec_logits = torch.empty((max_draft + 1, self.text_cfg.vocab_size), device=self.dev, dtype=torch.float32) if drafter is not None else None
+
+            def _dec_step_c():
+                st = torch.cuda.current_stream(self.dev).cuda_stream
+                self.lib.krt_engine_decode_step(
+                    self._engine_handle, emb_buf.data_ptr(),
+                    kv_cache.block_table.data_ptr(), kv_cache.pos_gpu.data_ptr(), kv_cache.cur_len_gpu.data_ptr(),
+                    out_logits.data_ptr(), out_tok_gpu.data_ptr(), st,
+                )
+
+            graph = None
+            if self.use_cuda_graph:
+                kv_cache.pos_gpu.fill_(n_prompt)
+                kv_cache.cur_len_gpu.fill_(n_prompt + 1)
                 self.fetch_embed_async(next_tok, emb_buf)
-                kv_cache.set_pos_len_async(cur_pos, cur_pos + 1)
-                if graph is not None:
-                    graph.replay()
-                else:
+                s = torch.cuda.Stream(device=self.dev)
+                s.wait_stream(torch.cuda.current_stream(self.dev))
+                with torch.cuda.stream(s):
                     _dec_step_c()
-                next_tok = int(out_tok_gpu.item())
-                gen.append(next_tok)
-                full_ctx.append(next_tok)
-                cur_pos += 1
+                    _dec_step_c()
+                torch.cuda.current_stream(self.dev).wait_stream(s)
+                torch.cuda.synchronize(self.dev)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    _dec_step_c()
+                torch.cuda.synchronize(self.dev)
 
-        torch.cuda.synchronize(self.dev)
-        dt_dec = time.perf_counter() - t_dec0
-        return gen, {
-            "prompt_tokens": n_prompt,
-            "gen_tokens": len(gen),
-            "prefill_s": round(dt_pf, 4),
-            "prefill_tok_s": round(n_prompt / max(dt_pf, 1e-6), 1),
-            "decode_s": round(dt_dec, 4),
-            "decode_tok_s": round(max(len(gen) - 1, 1) / max(dt_dec, 1e-6), 2),
-            "total_s": round(time.perf_counter() - t_start, 4),
-            "kv_dtype": self.kv_dtype,
-            "kv_vram_mb": round(kv_cache.vram_bytes() / (1024**2), 1),
-            "spec_steps": spec_steps,
-            "spec_accepted": spec_accepted,
-            "memory_mode": "full",
-        }
+            t_dec0 = time.perf_counter()
+            cur_pos = n_prompt
+            spec_steps = 0
+            spec_accepted = 0
+            while len(gen) < max_new_tokens:
+                if next_tok in self.eos_ids or cur_pos >= eff_max_seq - 1:
+                    break
+                draft = drafter.propose(full_ctx, max_draft=min(max_draft, eff_max_seq - cur_pos - 2, max_new_tokens - len(gen))) if drafter is not None else []
+                if draft and spec_logits is not None:
+                    preds_m = self.verify_spec_chain_graph(next_tok, draft, cur_pos, kv_cache, spec_logits, greedy=True)
+                    new_toks, n_acc = verify_draft_chain_greedy_from_preds(preds_m, draft)
+                    spec_steps += 1
+                    spec_accepted += n_acc
+                    for t in new_toks:
+                        gen.append(t)
+                        full_ctx.append(t)
+                        cur_pos += 1
+                        next_tok = t
+                        if t in self.eos_ids or len(gen) >= max_new_tokens or cur_pos >= eff_max_seq - 1:
+                            break
+                else:
+                    self.fetch_embed_async(next_tok, emb_buf)
+                    kv_cache.set_pos_len_async(cur_pos, cur_pos + 1)
+                    if graph is not None:
+                        graph.replay()
+                    else:
+                        _dec_step_c()
+                    next_tok = int(out_tok_gpu.item())
+                    gen.append(next_tok)
+                    full_ctx.append(next_tok)
+                    cur_pos += 1
+
+            torch.cuda.synchronize(self.dev)
+            dt_dec = time.perf_counter() - t_dec0
+            return gen, {
+                "prompt_tokens": n_prompt,
+                "gen_tokens": len(gen),
+                "prefill_s": round(dt_pf, 4),
+                "prefill_tok_s": round(n_prompt / max(dt_pf, 1e-6), 1),
+                "decode_s": round(dt_dec, 4),
+                "decode_tok_s": round(max(len(gen) - 1, 1) / max(dt_dec, 1e-6), 2),
+                "total_s": round(time.perf_counter() - t_start, 4),
+                "kv_dtype": self.kv_dtype,
+                "kv_vram_mb": round(kv_cache.vram_bytes() / (1024**2), 1),
+                "max_seq": eff_max_seq,
+                "spec_steps": spec_steps,
+                "spec_accepted": spec_accepted,
+                "memory_mode": "full",
+            }
+        finally:
+            # Release graphs bound to the temporary local `kv_cache` & `spec_logits` before they are freed!
+            self._invalidate_spec_graphs()
+            self._bound_kv_sig = None
 
     @torch.no_grad()
     def generate_greedy_halo(
