@@ -50,19 +50,21 @@
 
 *(See [`docs/architecture_v5.md`](docs/architecture_v5.md) for the full v5 kernel & math specification, and [`docs/architecture_v5_harness_gateway.md`](docs/architecture_v5_harness_gateway.md) for the universal gateway & prefix-pool design.)*
 
-### Measured 30B Single-GPU Performance (`Muse-Glimmer-1.5-30B-PCLQ`, $L=16$, 52 Layers)
+### Measured 30B Single-GPU Performance (`krt` v1 → v5, `Muse-Glimmer-1.5-30B-PCLQ`, $L=16$, 52 Layers)
 
-Measured on a single **RTX 5070 Ti (`sm_120`, 16 GB VRAM)** with `FP8` Paged KV (`max_seq = 24,576`) and `Q4_0` LM-Head (`4.00 bpw` `MODE_D_NP4P1`: `14.19 GB` alloc / `14.41 GB` resv; `2.00 bpw` `MODE_E_ZP4`: `13.27 GB` alloc / `14.43 GB` resv):
+![Kumiko Runtime (krt) v1–v5 Single-GPU 30B Inference Throughput Progression](docs/figures/fig5_v1_to_v5_speed_progression.png)
 
-| Workload | `krt` v3 (`4.00 bpw`, `G2`) | `krt` v4 (`4.00 bpw`, `NP4P1`) | **`krt` v5 (`2.00 bpw`, `ZP4`)** |
-| :--- | :---: | :---: | :---: |
-| **Pure `M=1` Decode `@ctx=128`** (CUDA Graph) | `5.06 tok/s` (`197.5 ms`) | `16.11 tok/s` (`62.08 ms`) | **`33.97 tok/s` (`29.44 ms`)** (`6.71×` vs v3) |
-| **Pure `M=1` Decode `@ctx=12,288`** (CUDA Graph) | `4.74 tok/s` (`211.1 ms`) | `15.17 tok/s` (`65.90 ms`) | **`30.41 tok/s` (`32.88 ms`)** (`6.42×` vs v3) |
-| **12K Context KV Attention Overhead** | `+13.6 ms/tok` | `+3.82 ms/tok` | **`+3.44 ms/tok`** (`3.95×` lower) |
-| **Speculative Decode (Code Refactor, 192 tok, 100% exact)** | `5.06 tok/s` | `61.40 tok/s` (`165` acc / `24` steps) | **`132.90 tok/s`** (`163` acc / `25` steps, **`26.3×`** vs v3) |
-| **Prefill Tail `M=20`** | `~2,700 ms` (`~7.4 tok/s`) | `178.44 ms` (`112.08 tok/s`) | **`117.20 ms` (`170.65 tok/s`)** (`~23.0×` vs v3) |
-| **Prefill `M=512` / `M=1,024` / `M=2,048`** | `~660–785 tok/s` | `1,646` / `1,898` / `1,739 tok/s` | `1,177` / `1,247` / `1,229 tok/s` *(unpack path; zero-unpack fused ZP4 & `MODE_F_FITQ2` available in `csrc/krt_fitq2_igemm_v5.cuh`)* |
-| **Prefill `M=12,288`** | `~660–730 tok/s` | `1,321 tok/s` (`9.30 s`) | `1,159 tok/s` (`10.60 s`) |
+> **Figure 5 | End-to-end single-GPU 30B inference throughput progression across Kumiko Runtime (`krt`) v1–v5.** Measured on a single **RTX 5070 Ti (`sm_120`, 16 GB VRAM)** running 52-layer `Muse-Glimmer-1.5-30B-PCLQ` ($L = 16$, $V = 202{,}048$). Versions `v1`–`v5` left of the dashed vertical divider are evaluated at identical `4.00 bpw` bitrate (`Muse-Glimmer-1.5-30B-PCLQ-4p0b-L16`); `v5 (2b)` right of the divider evaluates v5's Zero-Polar `MODE_E_ZP4` on `2.00 bpw` (`Muse-Glimmer-1.5-30B-PCLQ-2p0b-L16`). `v2`–`v5` use `FP8` Paged KV (`max_seq = 24,576`) and `Q4_0` LM-Head; `v1` uses its native `BF16` static KV and `INT8` LM-Head. **(a)** Pure `M = 1` CUDA-Graph decode throughput (`tok/s`, 32 timed steps) at `@ctx = 128` (solid bars) vs `@ctx = 12,288` (outlined bars); `v1` spills WDDM shared memory at 12K due to its unchunked dense BF16 mask, whereas `v5` reaches `27.11 tok/s` (`17.3×` vs `v1`) at `4.00 bpw` and `46.14 tok/s` (`29.4×`) at `2.00 bpw`. **(b)** 192-token Code-Refactor exact greedy decode (`100%` bitwise match to `M = 1`): `v1`–`v3` run best in `M = 1` (`1.57` / `5.04` / `5.04 tok/s`), while CUDA-Graph speculative verification in `v4` (`61.40 tok/s`, `39×`) and fused Tensor Core `M = 2..16` verification in `v5` reach `112.77 tok/s` (`72×`, `4.00 bpw`) and `182.82 tok/s` (`116×`, `2.00 bpw`). **(c)** Chunked prefill throughput at `M = 1,024` (solid) and `M = 12,288` (outlined): `v1` spills WDDM at 12K (`26.5 tok/s`), whereas `v5` sustains `2,256 / 1,969 tok/s` (`4.00 bpw`) and `2,299 / 2,045 tok/s` (`2.00 bpw`, `77×` vs `v1` at 12K; `M = 20` tail improves from `3,109 ms` in `v2`/`v3` to `120.1 ms` in `v5`). All multipliers shown above bars are relative to `v1`. *(Vector source: [fig5_v1_to_v5_speed_progression.svg](docs/figures/fig5_v1_to_v5_speed_progression.svg); raw measurements: [v1_to_v5_bench_5070ti.json](docs/figures/v1_to_v5_bench_5070ti.json))*
+
+| Workload | `v1` (`4b`, PyTorch) | `v2` (`4b`, C++ `G2`) | `v3` (`4b`, Full $O(T)$) | `v4` (`4b`, `NP4P1`) | **`v5` (`4b`, 0-Stack `NP4P1`)** | **`v5` (`2b`, `ZP4`)** |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Pure `M=1` Decode `@ctx=128`** (CUDA Graph) | `1.57 tok/s`<br>(`636.6 ms`) | `5.07 tok/s`<br>(`197.4 ms`) | `5.06 tok/s`<br>(`197.4 ms`) | `16.11 tok/s`<br>(`62.08 ms`) | **`27.11 tok/s`**<br>(`36.89 ms`, **`17.3×`**) | **`46.14 tok/s`**<br>(`21.67 ms`, **`29.4×`**) |
+| **Pure `M=1` Decode `@ctx=12,288`** (CUDA Graph) | WDDM spill | `4.75 tok/s`<br>(`210.6 ms`) | `4.73 tok/s`<br>(`211.2 ms`) | `15.17 tok/s`<br>(`65.90 ms`) | **`24.70 tok/s`**<br>(`40.49 ms`) | **`39.62 tok/s`**<br>(`25.24 ms`) |
+| **12K Context KV Attention Overhead** | — | `+13.24 ms/tok` | `+13.80 ms/tok` | `+3.82 ms/tok` | **`+3.60 ms/tok`** | **`+3.57 ms/tok`** |
+| **Code Refactor (192 tok, 100% Exact Greedy)** | `1.57 tok/s` (`M=1`) | `5.04 tok/s` (`M=1`) | `5.04 tok/s` (`M=1`) | `61.40 tok/s` (`39×`) | **`112.77 tok/s`** (**`72×`**) | **`182.82 tok/s`** (**`116×`**) |
+| **Prefill Tail `M=20`** | `54.7 tok/s`<br>(`365.7 ms`) | `6.43 tok/s`<br>(`3,110 ms`) | `6.43 tok/s`<br>(`3,109 ms`) | `112.1 tok/s`<br>(`178.4 ms`) | **`146.5 tok/s`**<br>(`136.5 ms`) | **`166.5 tok/s`**<br>(`120.1 ms`) |
+| **Prefill `M=512` / `1,024` / `2,048`** | `772` / `989` / `1,091` | `841` / `836` / `827` | `840` / `836` / `827` | `1,646` / `1,898` / `1,739` | **`1,846` / `2,256` / `2,190`** | **`2,270` / `2,299` / `2,289`** |
+| **Prefill `M=12,288`** | `26.5 tok/s`<br>(WDDM spill) | `793.5 tok/s`<br>(`15.49 s`) | `793.1 tok/s`<br>(`15.49 s`) | `1,321.2 tok/s`<br>(`9.30 s`) | **`1,969.3 tok/s`**<br>(`6.24 s`, **`74×`**) | **`2,044.9 tok/s`**<br>(`6.01 s`, **`77×`**) |
 
 *(See [`docs/architecture_v5.md`](docs/architecture_v5.md) and [`docs/architecture_v4.md`](docs/architecture_v4.md) for the full kernel & math specifications.)*
 
@@ -401,7 +403,7 @@ Official Kumiko Runtime vector logos are bundled under [`docs/assets/logo/`](doc
     <a href="docs/architecture_v3.md">Architecture v3</a> &nbsp;&middot;&nbsp;
     <a href="docs/architecture_memory_rt_and_noesis.md">Memory / RT / Noesis Design</a> &nbsp;&middot;&nbsp;
     <a href="https://github.com/Altena-Works/research/tree/main/pclq">PCLQ Preprint</a> &nbsp;&middot;&nbsp;
-    <a href="formal/PclqRtInvariants.lean">Lean 4 Proofs (33)</a> &nbsp;&middot;&nbsp;
+    <a href="formal/PclqRtInvariants.lean">Lean 4 Proofs (30)</a> &nbsp;&middot;&nbsp;
     <a href="CONTRIBUTING.md">Contributing</a> &nbsp;&middot;&nbsp;
     <a href="SECURITY.md">Security</a> &nbsp;&middot;&nbsp;
     <a href="CHANGELOG.md">Changelog</a> &nbsp;&middot;&nbsp;

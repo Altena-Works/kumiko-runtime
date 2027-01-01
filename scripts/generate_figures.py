@@ -16,7 +16,9 @@ Design compliance:
 """
 from __future__ import annotations
 
+import argparse
 import html
+import json
 import os
 import subprocess
 import tempfile
@@ -1341,6 +1343,246 @@ def build_fig4() -> tuple[str, int, int]:
     return s.build(), W, H
 
 
+# ==============================================================================
+# FIGURE 5: v1 -> v5 Single-GPU 30B Inference Throughput Progression (1x3)
+# ==============================================================================
+def build_fig5() -> tuple[str, int, int]:
+    data_path = OUT_DIR / "v1_to_v5_bench_5070ti.json"
+    raw = json.loads(data_path.read_text(encoding="utf-8"))
+    vs = raw["versions"]
+
+    W, H = 1600, 560
+    s = SvgBuilder(W, H)
+
+    # Monochrome-first + CVD-safe Okabe-Ito / Paul Tol muted accents
+    C_V1 = "#A4ADB8"
+    C_V2 = "#7E8896"
+    C_V3 = "#5C6670"
+    C_V4 = C_BLUE
+    C_V5_4B = C_TEAL
+    C_V5_2B = C_VIOLET
+
+    order = [
+        ("v1", "v1", "PyTorch", C_V1),
+        ("v2", "v2", "C++ G2", C_V2),
+        ("v3", "v3", "Full O(T)", C_V3),
+        ("v4", "v4", "NP4P1", C_V4),
+        ("v5_4b", "v5", "0-Stack", C_V5_4B),
+        ("v5_2b", "v5 (2b)", "ZP4 2b", C_V5_2B),
+    ]
+
+    # Top title (light weight) + compact right hardware tag
+    s.text(
+        36, 33,
+        "Kumiko Runtime (krt) v1–v5 Single-GPU 30B Inference Throughput Progression",
+        size=20.5, weight=300, fill=INK, family=FONT_TITLE,
+    )
+    s.text(
+        W - 36, 31,
+        "RTX 5070 Ti (16 GB) · Muse-Glimmer-1.5-30B-PCLQ (52L)",
+        size=9.4, weight=400, fill=INK_MUTED, family=FONT_MONO, anchor="end",
+    )
+    s.line(36, 45, W - 36, 45, stroke=RULE, sw=1.0)
+
+    # Shared compact top legend strip (version colors + solid/outlined/spill dual encoding)
+    ly = 65
+    lx = 36
+    ver_legend = [
+        ("v1 (4b)", C_V1),
+        ("v2 (4b)", C_V2),
+        ("v3 (4b)", C_V3),
+        ("v4 (4b)", C_V4),
+        ("v5 (4b)", C_V5_4B),
+        ("v5 (2b ZP4)", C_V5_2B),
+    ]
+    for lbl, col in ver_legend:
+        s.rect(lx, ly - 9, 11, 11, fill=col, stroke=col, sw=0.8)
+        s.text(lx + 16, ly, lbl, size=9.2, weight=600 if col in (C_V4, C_V5_4B, C_V5_2B) else 400, fill=INK, family=FONT_SANS)
+        lx += 78 if len(lbl) <= 8 else 102
+
+    # Right-side dual-encoding key
+    s.line(lx + 8, ly - 11, lx + 8, ly + 4, stroke=RULE, sw=1.0)
+    rx_k = lx + 24
+    s.rect(rx_k, ly - 9, 11, 11, fill=C_V3, stroke=C_V3, sw=0.8)
+    s.text(rx_k + 16, ly, "Primary (@128 / Best Greedy / M=1,024)", size=9.0, weight=500, fill=INK_SEC)
+    rx_k += 252
+    s.rect(rx_k, ly - 9, 11, 11, fill=BG, stroke=C_V3, sw=1.8)
+    s.text(rx_k + 16, ly, "Long-Ctx (@12K / M=12,288)", size=9.0, weight=500, fill=INK_SEC)
+    rx_k += 186
+    s.rect(rx_k, ly - 9, 11, 11, fill="url(#hatch-warn)", stroke=C_WARN, sw=1.1, dash="2,1.5")
+    s.text(rx_k + 16, ly, "WDDM Spillover", size=9.0, weight=500, fill=C_WARN)
+
+    s.line(36, 80, W - 36, 80, stroke=GRID, sw=1.0)
+
+    # Panel geometry (1x3 horizontal band)
+    panels = [
+        (36, 490, "a", "Pure M=1 Decode (CUDA Graph)", "tok/s", 55.0, [0, 10, 20, 30, 40, 50]),
+        (555, 490, "b", "Code-Refactor Decode (192 tok, 100% Exact)", "tok/s", 215.0, [0, 50, 100, 150, 200]),
+        (1074, 490, "c", "Prefill Throughput (M=1,024 vs M=12,288)", "tok/s", 2700.0, [0, 500, 1000, 1500, 2000, 2500]),
+    ]
+
+    y_top = 152.0
+    y_bot = 502.0
+    plot_h = y_bot - y_top
+
+    def make_yp(y_max: float):
+        return lambda val: y_bot - (val / y_max) * plot_h
+
+    for p_idx, (px, pw, letter, title, unit, y_max, y_ticks) in enumerate(panels):
+        yp = make_yp(y_max)
+
+        # Panel header
+        s.text(px, 106, letter, size=14.5, weight=700, fill=INK, family=FONT_SANS)
+        s.text(px + 17, 106, title, size=11.4, weight=600, fill=INK, family=FONT_SANS)
+        s.text(px + pw, 106, f"{unit} (higher is better)", size=8.6, weight=400, fill=INK_MUTED, family=FONT_MONO, anchor="end")
+
+        x0 = px + 54.0
+        x1 = px + pw - 8.0
+
+        # Group centers (5 iso-bitrate 4.00 bpw + dashed divider + 1 2.00 bpw)
+        cxs = [x0 + 34.0 + i * 68.0 for i in range(5)] + [x0 + 388.0]
+        x_div = x0 + 346.0
+
+        # Subtle regime tint behind 2.00 bpw column + dashed regime divider
+        s.rect(x_div, y_top - 22, x1 - x_div, plot_h + 22, fill=SURFACE, stroke=None)
+        s.line(x_div, y_top - 22, x_div, y_bot, stroke="#9AA3AE", sw=1.1, dash="4,3")
+
+        # Regime labels above plot
+        s.text((x0 + x_div) / 2.0, y_top - 10, "4.00 bpw (iso-bitrate)", size=8.5, weight=600, fill=INK_MUTED, family=FONT_MONO, anchor="middle")
+        s.text((x_div + x1) / 2.0, y_top - 10, "2.00 bpw", size=8.5, weight=700, fill=C_V5_2B, family=FONT_MONO, anchor="middle")
+
+        # Horizontal gridlines + outward ticks
+        for tv in y_ticks:
+            ty = yp(tv)
+            if tv > 0:
+                s.line(x0, ty, x1, ty, stroke=GRID, sw=0.9)
+            s.line(x0 - 4.5, ty, x0, ty, stroke=INK, sw=1.0)
+            tlbl = f"{tv:,}" if tv >= 1000 else str(tv)
+            s.text(x0 - 8, ty + 3.2, tlbl, size=8.8, weight=400, fill=INK_SEC, family=FONT_MONO, anchor="end")
+
+        # Open-frame axes (left + bottom spines only)
+        s.line(x0, y_top - 4, x0, y_bot, stroke=INK, sw=1.1)
+        s.line(x0, y_bot, x1, y_bot, stroke=INK, sw=1.1)
+
+        # Panel-specific bars
+        if p_idx == 0:
+            # Panel a: Pure M=1 Decode (@128 solid vs @12,288 outlined)
+            bw = 21.0
+            v1_base = vs["v1"]["decode_m1_128_tok_s"]
+            for i, (key, lbl, sub, col) in enumerate(order):
+                rec = vs[key]
+                cx = cxs[i]
+                v_short = rec["decode_m1_128_tok_s"]
+                v_long = rec["decode_m1_12288_tok_s"]
+
+                # Solid bar (@128)
+                h1 = (v_short / y_max) * plot_h
+                y1 = y_bot - h1
+                s.rect(cx - bw - 2.0, y1, bw, h1, fill=col, stroke=col, sw=0.9)
+                s.text(cx - bw / 2.0 - 3.0, y1 - 5.5, f"{v_short:.1f}", size=8.5, weight=700, fill=INK if i >= 3 else INK_SEC, family=FONT_MONO, anchor="middle")
+
+                # Outlined bar (@12,288) or WDDM spill marker
+                if v_long is None:
+                    sh = 14.0
+                    s.rect(cx + 2.0, y_bot - sh, bw, sh, fill="url(#hatch-warn)", stroke=C_WARN, sw=1.1, dash="2,1.5")
+                    s.text(cx + bw / 2.0 + 3.0, y_bot - sh - 5.0, "spill", size=8.0, weight=600, fill=C_WARN, family=FONT_MONO, anchor="middle")
+                else:
+                    h2 = (v_long / y_max) * plot_h
+                    y2 = y_bot - h2
+                    s.rect(cx + 2.0, y2, bw, h2, fill=BG, stroke=col, sw=1.7)
+                    s.text(cx + bw / 2.0 + 3.0, y2 - 5.5, f"{v_long:.1f}", size=8.3, weight=500, fill=INK_SEC, family=FONT_MONO, anchor="middle")
+
+                # Speedup badge vs v1 above key milestones (v2, v4, v5 4b, v5 2b)
+                if key in ("v2", "v4", "v5_4b", "v5_2b"):
+                    mult = v_short / v1_base
+                    bx = cx - bw / 2.0 - 3.0
+                    bg_chip = SURFACE if key == "v5_2b" else BG
+                    s.rect(bx - 16.0, y1 - 27.5, 32.0, 11.5, fill=bg_chip, stroke=None)
+                    s.text(bx, y1 - 18.5, f"{mult:.1f}x", size=8.4, weight=700, fill=col, family=FONT_MONO, anchor="middle")
+
+                # X-axis tick + labels
+                s.line(cx, y_bot, cx, y_bot + 4.0, stroke=INK, sw=0.9)
+                s.text(cx, y_bot + 17.5, lbl, size=9.4, weight=700 if i >= 3 else 500, fill=INK if i >= 3 else INK_SEC, family=FONT_SANS, anchor="middle")
+                s.text(cx, y_bot + 31.0, sub, size=8.2, weight=400, fill=INK_MUTED, family=FONT_MONO, anchor="middle")
+
+        elif p_idx == 1:
+            # Panel b: Code-Refactor 192-tok Exact Greedy Decode
+            bw = 36.0
+            v1_base = vs["v1"]["code_edit_best_tok_s"]
+            mode_tags = {
+                "v1": "M=1 only",
+                "v2": "M=1 best",
+                "v3": "M=1 best",
+                "v4": "Spec M<=8",
+                "v5_4b": "TC Spec",
+                "v5_2b": "ZP4 Spec",
+            }
+            for i, (key, lbl, _sub, col) in enumerate(order):
+                rec = vs[key]
+                cx = cxs[i]
+                val = rec["code_edit_best_tok_s"]
+                h1 = (val / y_max) * plot_h
+                y1 = y_bot - h1
+                s.rect(cx - bw / 2.0, y1, bw, h1, fill=col, stroke=col, sw=0.9)
+                s.text(cx, y1 - 5.5, f"{val:.1f}", size=8.8, weight=700, fill=INK if i >= 3 else INK_SEC, family=FONT_MONO, anchor="middle")
+                if key in ("v2", "v4", "v5_4b", "v5_2b"):
+                    mult = val / v1_base
+                    ms = f"{mult:.0f}x" if mult >= 10 else f"{mult:.1f}x"
+                    bg_chip = SURFACE if key == "v5_2b" else BG
+                    s.rect(cx - 16.0, y1 - 28.0, 32.0, 11.5, fill=bg_chip, stroke=None)
+                    s.text(cx, y1 - 19.0, ms, size=8.5, weight=700, fill=col, family=FONT_MONO, anchor="middle")
+
+                s.line(cx, y_bot, cx, y_bot + 4.0, stroke=INK, sw=0.9)
+                s.text(cx, y_bot + 17.5, lbl, size=9.4, weight=700 if i >= 3 else 500, fill=INK if i >= 3 else INK_SEC, family=FONT_SANS, anchor="middle")
+                s.text(cx, y_bot + 31.0, mode_tags[key], size=8.2, weight=400, fill=INK_MUTED, family=FONT_MONO, anchor="middle")
+
+        else:
+            # Panel c: Prefill Throughput (M=1,024 solid vs M=12,288 outlined)
+            bw = 21.0
+            for i, (key, lbl, sub, col) in enumerate(order):
+                rec = vs[key]
+                cx = cxs[i]
+                v_1k = rec["prefill_1024_tok_s"]
+                v_12k = rec["prefill_12288_tok_s"]
+                is_spill = bool(rec.get("prefill_12288_wddm_spill", False))
+
+                # Solid bar (M=1,024)
+                h1 = (v_1k / y_max) * plot_h
+                y1 = y_bot - h1
+                s.rect(cx - bw - 2.0, y1, bw, h1, fill=col, stroke=col, sw=0.9)
+                s.text(cx - bw / 2.0 - 3.5, y1 - 5.5, f"{round(v_1k)}", size=8.4, weight=700, fill=INK if i >= 3 else INK_SEC, family=FONT_MONO, anchor="middle")
+
+                # Outlined bar (M=12,288)
+                h2 = max((v_12k / y_max) * plot_h, 5.0)
+                y2 = y_bot - h2
+                if is_spill:
+                    s.rect(cx + 2.0, y2, bw, h2, fill="url(#hatch-warn)", stroke=C_WARN, sw=1.1, dash="2,1.5")
+                    s.text(cx + bw / 2.0 + 3.5, y2 - 5.5, f"{round(v_12k)}", size=8.3, weight=700, fill=C_WARN, family=FONT_MONO, anchor="middle")
+                    s.text(cx + bw / 2.0 + 3.5, y2 - 17.0, "spill", size=7.9, weight=600, fill=C_WARN, family=FONT_MONO, anchor="middle")
+                else:
+                    s.rect(cx + 2.0, y2, bw, h2, fill=BG, stroke=col, sw=1.7)
+                    s.text(cx + bw / 2.0 + 3.5, y2 - 5.5, f"{round(v_12k)}", size=8.2, weight=500, fill=INK_SEC, family=FONT_MONO, anchor="middle")
+
+                # Speedup badge vs v1 for v4 & v5 on M=1,024 (uniform anchor across all panels)
+                if key in ("v4", "v5_4b", "v5_2b"):
+                    mult = v_1k / vs["v1"]["prefill_1024_tok_s"]
+                    bx = cx - bw / 2.0 - 3.5
+                    bg_chip = SURFACE if key == "v5_2b" else BG
+                    s.rect(bx - 16.0, y1 - 27.5, 32.0, 11.5, fill=bg_chip, stroke=None)
+                    s.text(bx, y1 - 18.5, f"{mult:.1f}x", size=8.4, weight=700, fill=col, family=FONT_MONO, anchor="middle")
+
+                s.line(cx, y_bot, cx, y_bot + 4.0, stroke=INK, sw=0.9)
+                s.text(cx, y_bot + 17.5, lbl, size=9.4, weight=700 if i >= 3 else 500, fill=INK if i >= 3 else INK_SEC, family=FONT_SANS, anchor="middle")
+                s.text(cx, y_bot + 31.0, sub, size=8.2, weight=400, fill=INK_MUTED, family=FONT_MONO, anchor="middle")
+
+        # Subtle vertical divider between panels
+        if p_idx < 2:
+            div_x = px + pw + 14.5
+            s.line(div_x, 92, div_x, H - 18, stroke=GRID, sw=1.0)
+
+    return s.build(), W, H
+
+
 def render_png_cpu(svg_path: Path, png_path: Path, width: int, height: int) -> None:
     candidates = [
         Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
@@ -1379,14 +1621,22 @@ def render_png_cpu(svg_path: Path, png_path: Path, width: int, height: int) -> N
 
 
 def main() -> None:
+    ap = argparse.ArgumentParser(description="Generate Kumiko Runtime publication figures (SVG + 2x CPU PNG).")
+    ap.add_argument("--only", type=str, default=None, help="Optional comma-separated figure keys (fig1..fig5)")
+    args = ap.parse_args()
+
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     specs = [
-        ("fig1_overall_architecture", build_fig1),
-        ("fig2_pclq_polar_swar_theory", build_fig2),
-        ("fig3_streamk_lut_theory", build_fig3),
-        ("fig4_paged_kv_spec_q4_theory", build_fig4),
+        ("fig1", "fig1_overall_architecture", build_fig1),
+        ("fig2", "fig2_pclq_polar_swar_theory", build_fig2),
+        ("fig3", "fig3_streamk_lut_theory", build_fig3),
+        ("fig4", "fig4_paged_kv_spec_q4_theory", build_fig4),
+        ("fig5", "fig5_v1_to_v5_speed_progression", build_fig5),
     ]
-    for stem, builder in specs:
+    only_set = {k.strip() for k in args.only.split(",") if k.strip()} if args.only else None
+    for key, stem, builder in specs:
+        if only_set and key not in only_set:
+            continue
         svg_text, w, h = builder()
         svg_path = OUT_DIR / f"{stem}.svg"
         png_path = OUT_DIR / f"{stem}.png"
