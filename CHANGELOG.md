@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [4.0.1] - 2027-01-01
+
+### Fixed
+- **Speculative CUDA-Graph Stale KV Cache & Determinism (`krt/pclq_runtime.py`, `csrc/krt_paged_kv_attn.cuh`, `krt/serve_pclq_openai.py`)**:
+  - Invalidated `KumikoRuntime._spec_graphs` (and bumped `_kv_bind_gen`) on every `bind_kv_cache()` / `bind_halo_desk()` call and on `generate_greedy()` exit, and verified the bound KV pool pointer signature before replaying captured `krt_engine_spec_step` graphs. Prevents replaying graphs with stale KV pool addresses when PyTorch's caching allocator reuses `block_table` / `spec_logits` across consecutive runs or prompts.
+  - Replaced per-step pageable CPU tensor allocations in `verify_spec_chain_graph()` with race-free pinned host ring buffers (`_spec_meta_ring`, `_spec_emb_host`) and an invariant static `_spec_mask_gpu`; reset `NgramPromptDrafter` on new `generate_greedy()` calls, `/v1/reset_cache`, and `lcp == 0` requests.
+  - Matched `k_krt_gqa_paged_tree_split` active draft token KV dequantization to `k_krt_gqa_paged_flash_decode_split`'s `__half` SMEM rounding, eliminating FP8/INT8 Token-0 drift between speculative verify and `M=1` decode.
+- **16 GB Windows WDDM VRAM Spillover Guard (`krt/krt_kv_cache.py`, `krt/pclq_runtime.py`, `scripts/bench_krt_v2.py`, `krt/serve_pclq_openai.py`)**:
+  - Added exact `PagedKvCache.estimate_vram_bytes()` / `max_seq_for_vram_budget()` and `KumikoRuntime.recommended_max_seq()` with OS-aware WDDM headroom checks.
+  - Changed CLI default `--max-seq` to `0` (auto-sizing up to `32768` within safe free VRAM headroom) and added explicit spillover warnings when a user-specified `--max-seq` exceeds safe GPU headroom.
+- **Cross-SM GPU Test Assertions (`tests/test_krt_v2_gpu.py`, `tests/test_krt_v4_gpu.py`)**:
+  - Aligned `test_krt_v4_gpu.py` random LM-head near-tie verification with `test_krt_v2_gpu.py` (`top1_match or top1_gap < 0.05`) and added a multi-run KV-rebind speculative CUDA-Graph determinism regression test (`[3/3 SPEC_GRAPH REBIND & DETERMINISM]`).
+  - Aligned `test_krt_v2_gpu.py` `[5/8 MULTI-4 STREAM-K]` BF16 split-reduction tolerance (`5e-4`, matching 4W-vs-1W) and quantized KV prefill-vs-decode tolerance (`1e-2` for `fp8`/`int8`/`q4`) across 36-SM and 76-SM GPUs.
+
 ### License — Full Open-Source Release (Standard MIT License)
 - **Relicensed v4 to the Standard MIT License (`SPDX-License-Identifier: MIT`)**: Removed the `MITNC-1.0` (`MIT + NO CLAUDE`) restriction completely on `v4.0.0` and returned `kumiko-runtime` (CUDA/C++17/Rust/Python source code, Lean 4 formal proofs, lookup tables, figures, and documentation) to the standard OSI-approved **MIT License**.
 

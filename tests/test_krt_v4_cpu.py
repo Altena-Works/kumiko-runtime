@@ -30,6 +30,7 @@ if str(ROOT) not in sys.path:
 
 import numpy as np
 
+from krt.krt_kv_cache import PagedKvCache
 from krt.krt_speculative import NgramPromptDrafter, verify_draft_chain_greedy_from_preds
 from krt.pclq_rt_format import (
     MODE_A_G2,
@@ -38,6 +39,7 @@ from krt.pclq_rt_format import (
     build_fast_ps_polar_table,
     transpose_polar_masks,
 )
+from krt.pclq_runtime import KumikoRuntime
 from krt.pclq_tables import DEFAULT_TABLES_DIR, load_pclq_n16k_table, resolve_table_path
 
 
@@ -102,7 +104,7 @@ def test_bundled_tables_and_fallback() -> None:
             raise AssertionError("Expected FileNotFoundError for missing rate 6.5")
         except FileNotFoundError:
             pass
-    print("  [1/4 BUNDLED TABLES] All 5 rates (1.50..8.00 bpw) + fallback_dirs PASS!", flush=True)
+    print("  [1/5 BUNDLED TABLES] All 5 rates (1.50..8.00 bpw) + fallback_dirs PASS!", flush=True)
 
 
 def test_fast_ps_polar_table_exactness() -> None:
@@ -157,7 +159,7 @@ def test_fast_ps_polar_table_exactness() -> None:
         ref_out = _polar_16384_np(ref_in)
         fast_out = _polar_16384_np(fast_in) ^ fast_tbl[:, 6]
         assert np.array_equal(ref_out, fast_out), f"FAST_PS mismatch for blk=({blk_k},{blk_n})"
-    print("  [2/4 FAST_PS POLAR TABLE] Bit-exact 5-stage PDEP + Polar(dither & ~mask) PASS!", flush=True)
+    print("  [2/5 FAST_PS POLAR TABLE] Bit-exact 5-stage PDEP + Polar(dither & ~mask) PASS!", flush=True)
 
 
 def test_incremental_ngram_drafter() -> None:
@@ -193,7 +195,7 @@ def test_incremental_ngram_drafter() -> None:
     assert verify_draft_chain_greedy_from_preds([5, 6, 7, 8], [1, 2, 3]) == ([5], 0)
     assert verify_draft_chain_greedy_from_preds([1, 2, 99, 8], [1, 2, 3]) == ([1, 2, 99], 2)
     assert verify_draft_chain_greedy_from_preds([1, 2, 3, 4], [1, 2, 3]) == ([1, 2, 3, 4], 3)
-    print("  [3/4 O(1) NGRAM DRAFTER] Exact parity vs O(N) scan + auto-reset + greedy_from_preds PASS!", flush=True)
+    print("  [3/5 O(1) NGRAM DRAFTER] Exact parity vs O(N) scan + auto-reset + greedy_from_preds PASS!", flush=True)
 
 
 def test_np4p1_algebraic_identities() -> None:
@@ -215,7 +217,45 @@ def test_np4p1_algebraic_identities() -> None:
                 assert s8 == u - 31
                 assert s8 + 4 * dk == w_orig
     assert (MODE_A_G2, MODE_C_BP3E4, MODE_D_NP4P1) == (0, 3, 4)
-    print("  [4/4 NP4P1 ALGEBRA & SWAR BIAS-31] Exhaustive bit-exact identity PASS!", flush=True)
+    print("  [4/5 NP4P1 ALGEBRA & SWAR BIAS-31] Exhaustive bit-exact identity PASS!", flush=True)
+
+
+def test_kv_vram_estimator_and_spec_graph_invalidation() -> None:
+    import torch
+
+    cpu = torch.device("cpu")
+    for kv_dtype in ("bf16", "fp8", "int8", "q4"):
+        for sparse in (False, True):
+            kv = PagedKvCache(
+                n_layers=2, n_kv_heads=2, max_seq=40, head_dim=128,
+                dev=cpu, kv_dtype=kv_dtype, enable_sparse_meta=sparse,
+            )
+            est = PagedKvCache.estimate_vram_bytes(
+                n_layers=2, n_kv_heads=2, max_seq=40, head_dim=128,
+                kv_dtype=kv_dtype, enable_sparse_meta=sparse,
+            )
+            assert est == kv.vram_bytes(), f"KV VRAM estimate mismatch ({kv_dtype}, sparse={sparse}): {est} != {kv.vram_bytes()}"
+            fit_seq = PagedKvCache.max_seq_for_vram_budget(
+                budget_bytes=est, n_layers=2, n_kv_heads=2, head_dim=128,
+                kv_dtype=kv_dtype, enable_sparse_meta=sparse, min_seq=16,
+            )
+            assert fit_seq == 48, f"Expected page-aligned max_seq=48 for 3 pages, got {fit_seq}"
+
+    # Verify spec graph invalidation bumps generation and drops stale graphs
+    rt = object.__new__(KumikoRuntime)
+    rt._spec_graphs = {(0, 1, 2, 4): "stale_graph"}  # type: ignore[assignment]
+    rt._kv_bind_gen = 0
+    rt._invalidate_spec_graphs()
+    assert rt._spec_graphs == {} and rt._kv_bind_gen == 1
+
+    # Verify prefill_chunk OOB guard prevents silent KV page overrun
+    kv_small = PagedKvCache(n_layers=1, n_kv_heads=2, max_seq=32, head_dim=128, dev=cpu, kv_dtype="fp8")
+    try:
+        rt.prefill_chunk([1] * 40, 0, kv_small, torch.empty((16,)))
+        raise AssertionError("Expected ValueError for prefill_chunk exceeding kv_cache.max_seq")
+    except ValueError:
+        pass
+    print("  [5/5 KV VRAM ESTIMATOR & SPEC GRAPH INVALIDATION] Exact bytes (4 dtypes x sparse) + OOB guard + rebind clear PASS!", flush=True)
 
 
 def main() -> None:
@@ -224,6 +264,7 @@ def main() -> None:
     test_fast_ps_polar_table_exactness()
     test_incremental_ngram_drafter()
     test_np4p1_algebraic_identities()
+    test_kv_vram_estimator_and_spec_graph_invalidation()
     print("=== ALL krt v4 CPU TESTS PASSED ===", flush=True)
 
 
