@@ -17,6 +17,7 @@
   <a href="https://huggingface.co/4ltena/Muse-Glimmer-1.5-30B-PCLQ"><img alt="Hugging Face: Muse-Glimmer-1.5-30B-PCLQ" src="https://img.shields.io/badge/Hugging%20Face-30B--PCLQ-E8A900.svg"></a>
   <br><br>
   <a href="#whats-new-in-v5">What's New in v5</a> &nbsp;&middot;&nbsp;
+  <a href="#benchmarks">Benchmarks (v1–v5)</a> &nbsp;&middot;&nbsp;
   <a href="#overall-architecture">Architecture</a> &nbsp;&middot;&nbsp;
   <a href="#execution-regimes">Execution Regimes</a> &nbsp;&middot;&nbsp;
   <a href="#core-theory--algorithms">Core Theory</a> &nbsp;&middot;&nbsp;
@@ -50,6 +51,7 @@
 
 *(See [`docs/architecture_v5.md`](docs/architecture_v5.md) for the full v5 kernel & math specification, and [`docs/architecture_v5_harness_gateway.md`](docs/architecture_v5_harness_gateway.md) for the universal gateway & prefix-pool design.)*
 
+<a id="benchmarks"></a>
 ### Measured 30B Single-GPU Performance (`krt` v1 → v5, `Muse-Glimmer-1.5-30B-PCLQ`, $L=16$, 52 Layers)
 
 ![Kumiko Runtime (krt) v1–v5 Single-GPU 30B Inference Throughput Progression](docs/figures/fig5_v1_to_v5_speed_progression.png)
@@ -92,13 +94,13 @@ At initialization, `krt_probe_device_profile` (`csrc/krt_arch_hal.cuh`) inspects
 
 `csrc/krt_kernels.cu` dispatches every matmul and projection onto the optimal Speed-of-Light regime for batch size `M`:
 
-| Regime | Batch `M` | Primary Kernels | Key v2 Capabilities |
+| Regime | Batch `M` | Primary Kernels | Key v5 Capabilities |
 | :--- | :---: | :--- | :--- |
-| **Input Prep** | Any `M` | `k_krt_prep_i8_blk`, `k_krt_prep_multi_i8_blk`, `k_krt_postnorm_res_add` | SMEM-adaptive 2-pass Hadamard $Q_L$ (`FP32` SMEM → `FP16` SMEM up to `K = 49,152` → L2-tiled fallback); centered (`1+w`) & standard RMSNorm |
-| **R1: Decode** | `M = 1` | `k_krt_streamk_np4p1_m1`, `k_krt_streamk_bp3e4_m1`, `k_krt_streamk_multi_m1` | Default zero-loss `MODE_D_NP4P1` (`<14 KiB` SASS, 16 KB `ps_fast_tbl`, dynamic `sk_stride`, 24–32 warps/SM) + `MODE_C_BP3E4` + legacy `MODE_A_G2` (13-bit SMEM LUT & 4 auto-tuned LUT backends) |
-| **R2: Speculative** | `M = 2..8` (`..16`) | `k_krt_streamk_np4p1_mbatch`, `k_krt_gqa_tree_split_combine`, `k_krt_mma_m16` | CUDA-Graph-captured `krt_engine_spec_step` verifying 2–8 draft tokens in 1× `NP4P1` weight pass + GPU argmax (`32 B` H2D) with $O(1)$ incremental N-gram / Prompt-Lookup drafter |
-| **R3 / R4: Prefill** | `M > 8` | `k_krt_unpack_np4p1_nk` + `k_krt_igemm_v2_128x128` | Unpack `Carveout = 100` (carry-free `-31` SWAR) + 4-stage `cp.async.cg` + 1-bit XOR SMEM swizzle + `ldmatrix.x4/x2` + 1-sync/K-step + L2 Z-order CTA swizzling (`GROUP_M = 8`, `prefill_chunk = 1024`) |
-| **LM-Head & Argmax** | Any `M` | `k_krt_q4_lmhead_softcap`, `k_krt_int8_lmhead_softcap`, `k_krt_argmax_f32` | Zero-borrow `Q4_0` group-64 DP4A (`0.68 GiB` vs `1.25 GiB` INT8) + fused `output_multiplier` / `softcap * tanh` + deterministic GPU Argmax |
+| **Input Prep** | Any `M` | `k_krt_prep_i8_blk`, `k_krt_prep_multi_i8_blk`, `k_krt_postnorm_res_add` | SMEM-adaptive 2-pass Hadamard $Q_L$ (`FP32` SMEM → `FP16` SMEM up to `K = 49,152` → L2-tiled fallback); centered (`1+w`) & standard RMSNorm; fused 51-boundary prefill tail residual+prep |
+| **R1: Decode** | `M = 1` | `k_krt_streamk_zp4_m1`, `k_krt_streamk_np4p1_m1`, `k_krt_streamk_fitq2_m1`, `k_krt_streamk_bp3e4_m1` | Zero-Polar `MODE_E_ZP4` (`1.5–2b`, `63` regs, `32 warps/SM`, `0` stack/spill) + 0-stack deferred-lockstep `MODE_D_NP4P1` (`4b`, 16 KB `ps_fast_tbl`, branchless `swar_pack_em8_u32`) + pure-bit `MODE_F_FITQ2` + legacy `MODE_C_BP3E4` / `MODE_A_G2` |
+| **R2: Speculative** | `M = 2..16` | `k_krt_streamk_{np4p1,zp4,fitq2}_tc_mbatch`, `k_krt_gqa_tree_split_combine`, `k_krt_kv_compact_accepted_slots` | Unified 4-warp Tensor Core `mma.m16n8k32.s8` CUDA-Graph `krt_engine_spec_step` (`0` global unpack, `0` stack/spill) verifying up to 16 branching draft nodes from zero-VRAM `MultiBranchTreeDrafter` with collision-free in-place KV compaction |
+| **R3 / R4: Prefill** | `M > 16` | `k_krt_igemm_v4_128x64_k64`, `k_krt_igemm_v5_fused_zp4_128x64_k64`, `k_krt_igemm_v5_fused_fitq2_*` | `K_STAGE = 64` 2-CTA/SM 3-stage 2-bit XOR-swizzled `cp.async.cg` IGEMM (`16 mma`/barrier, `0` spill) overlapped with `k_krt_unpack_*` via race-free `KrtPrefillAsyncPipe`, plus zero-unpack fused ZP4 / pure-INT32 FITQ2 prefill & `sm_120a` native MXFP4 (`e2m1`) |
+| **LM-Head & Argmax** | Any `M` | `k_krt_q4_lmhead_softcap`, `k_krt_int8_lmhead_softcap`, `k_krt_argmax_f32` | Single-pass `BM = 16` zero-borrow `Q4_0` group-64 DP4A (`0.68 GiB` vs `1.25 GiB` INT8) + fused `output_multiplier` / `softcap * tanh` + deterministic GPU Argmax |
 
 ---
 
@@ -367,7 +369,7 @@ Official Kumiko Runtime vector logos are bundled under [`docs/assets/logo/`](doc
 ## Paper & Citation
 
 - **PCLQ v1.0 Preprint (EN / JA + Lean 4 proofs & evaluation artifacts):** [Altena-Works/research — `pclq/`](https://github.com/Altena-Works/research/tree/main/pclq)
-- **Quantized 30B Reference Checkpoint (4.00 bpw, $L=16$):** [4ltena/Muse-Glimmer-1.5-30B-PCLQ](https://huggingface.co/4ltena/Muse-Glimmer-1.5-30B-PCLQ)
+- **Quantized 30B Reference Checkpoints (`4.00 bpw` & `2.00 bpw`, $L=16$):** [4ltena/Muse-Glimmer-1.5-30B-PCLQ](https://huggingface.co/4ltena/Muse-Glimmer-1.5-30B-PCLQ)
 - **Citation Metadata:** See [`CITATION.cff`](CITATION.cff) or use GitHub's **Cite this repository** button.
 
 ---
