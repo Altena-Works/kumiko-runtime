@@ -6,6 +6,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [5.0.0] - 2027-01-01
+
+### License — Full Open-Source Release (Standard MIT License)
+- **Fully Open-Source under the Standard MIT License (`SPDX-License-Identifier: MIT`)**: Removed the `MITNC-1.0` (`MIT + NO CLAUDE`) restriction completely and returned `kumiko-runtime` (CUDA/C++17/Rust/Python source code, Lean 4 formal proofs, lookup tables, figures, and documentation) to the standard OSI-approved **MIT License**.
+
+### Added
+- **Zero-Polar `MODE_E_ZP4` (`rt_mode = 5`) & Zero-Unpack Fused ZP4 Prefill (`--weight-mode auto|zp4`)**: Eliminates BOTH Polar planes (`ps` and `neg`), Huffman LUTs, and inner-loop escapes completely on `1.50 / 2.00 bpw` checkpoints via the exact odd-lattice identity $w = (2u - 15) + \Delta w_{\text{outlier}}$ ($u \in [0..15]$, fixed `8,208 B/tile`, `99.995%` zero-outlier on `2.00 bpw`), backed by `pclq_rt_repack_to_zp4_cpu`, `k_krt_streamk_zp4_m1` (`32 warps/SM`, `0` stack / `0` spill), fused Tensor Core `k_krt_streamk_zp4_tc_mbatch` (`M = 2..16`), `k_krt_unpack_zp4_nk`, and zero-`d_w_unpack` fused `k_krt_igemm_v5_fused_zp4_128x64_k64` (`csrc/krt_fitq2_igemm_v5.cuh`, `max_diff = 0.0`).
+- **Pure-Bit `MODE_F_FITQ2` (`rt_mode = 6`, `2.008 bpw` Direct-INT8 SoA `16×16` Engine)**: Added pure-bit exact integer `2.008 bpw` codec and fused kernels in `csrc/krt_fitq2_igemm_v5.cuh` + `krt/pclq_rt_format.py` (`pack_fitq2_2b_cpu` / `decode_fitq2_2b_cpu`), including `64×128` half-tile `M=1` Stream-K (`k_krt_streamk_fitq2_m1`), fused `M=2..16` INT8 TC speculative verify (`k_krt_streamk_fitq2_tc_mbatch`), and zero-unpack pure-INT32 `128×128` multi-projection Prefill IGEMM (`k_krt_igemm_v5_fused_fitq2_rowsc_multi_128x128_k64`).
+- **Fused On-the-Fly Tensor Core `mma.m16n8k32.s8` Speculative/Batched Decode (`M = 2..16`) & Multi-Branch Tree Drafting**: Replaced scalar `dp4a` loops in `M = 2..16` `MODE_D_NP4P1`, `MODE_E_ZP4`, and `MODE_F_FITQ2` Stream-K with unified 4-warp Tensor Core `k_krt_streamk_{np4p1,zp4,fitq2}_tc_mbatch` (0 DRAM unpack, 0 stack/spill, analytical `sk_partials` bounds clamping) + `BM = 16` single-pass Q4/INT8 LM-Head + zero-VRAM `MultiBranchTreeDrafter` wired into both `KumikoRuntime` and `krt-serve` (`--speculative auto|tree|ngram|none`) with collision-free in-place `krt_engine_compact_kv_slots` KV compaction.
+- **`K_STAGE = 64` 2-CTA/SM Prefill IGEMM (`k_krt_igemm_v4_128x64_k64`), Fused Layer-Tail Prep & Race-Free Async Overlap (`KrtPrefillAsyncPipe`)**: Halved `__syncthreads()` barriers, eliminated idle `B`-load threads via 2-bit XOR-swizzled 3-stage `cp.async.cg` (16 `mma`/barrier in 36 KB SMEM = 2 CTAs/SM), fused 51 inter-layer residual+prep round-trips in prefill, and persisted cross-chunk event tracking on `KrtEngine`.
+- **Blackwell `sm_120a` Native MXFP4 (`e2m1`) Prefill GEMM Primitive**: Added architecture-guarded `mma.sync.aligned.kind::mxf4.block_scale.scale_vec::2X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue8m0` kernel (`k_krt_gemm_mxfp4_128x64_sm120a`, `launch_krt_mxfp4_gemm_bf16`, `launch_krt_quant_bf16_to_mxfp4_e2m1`, and CPU bit-exact `e2m1` codec) plus `scripts/bench_krt_v5_5070ti.py`.
+- **Zero-Stack & Deferred-Lockstep `MODE_D_NP4P1` (`rt_mode = 4`)**: Eliminated `112 B / 144 B / 80 B` local-memory stack frames and `4 B` register spills; replaced `s_ps4[16]` SMEM bank-conflict lookups with 2-op ALU `swar_spread_ps4_alu`; added branchless SWAR escape packing (`swar_pack_em8_u32`), `esc_stride == 0` zero-escape fast paths, 4× fewer `ps_fast_tbl` zero-mask loads, and deterministic row-grouped FP32 `k_krt_outlier_fixup`.
+- **Universal Multi-Protocol Agent & Eval Harness Gateway (`krt/gateway/`) + Zero-VRAM `PagedPrefixPool` (`krt/krt_prefix_pool.py`)**: Simultaneous single-port serving of OpenAI Chat Completions (`/v1/chat/completions`), OpenAI Responses (`/v1/responses`), Anthropic Messages (`/v1/messages`, `/v1/messages/count_tokens`), and Legacy Completions (`/v1/completions` + `logprobs`), with true token-by-token live SSE streaming (`muse_atem`, `hermes_qwen`, `generic_chat`), CORS/auth/`gzip`/chunked transport, `--print-client-config <harness>`, and 16-token block-aligned radix/LRU prefix pooling (0 extra VRAM, 0 CUDA Graph recaptures).
+- **Bundled `5.00 bpw` & `6.00 bpw` Lookup Tables (`tables/pclq_n16k_{5p00b,6p00b}.bin`) + Full `b_raw = 0/1/3` Dispatch**: Expanded bundled `DP160001` tables from 5 to 7 bitrates (`1.50 / 2.00 / 3.00 / 4.00 / 5.00 / 6.00 / 8.00 bpw`) and wired `b_raw == 1` (`6.00 bpw`) and `b_raw == 3` (`8.00 bpw`) dispatch across `csrc/krt_kernels.cu` and `csrc/krt_layer_engine.cuh`.
+- **Formal Verification & Test Suites**: Expanded `formal/PclqRtInvariants.lean` to **30 axiom-clean Lean 4 theorems** (Theorems 19–30 covering `MODE_E_ZP4`, `-15` SWAR, async ping-pong disjointness, analytical `M=2..16` Stream-K bounds, `K_STAGE=64` XOR swizzle, in-place tree KV compaction, `e2m1` MXFP4 bounds, `PagedPrefixPool` disjointness, `NP4P1` SWAR escape packing, and `MODE_F_FITQ2` algebra/SWAR) plus `tests/test_krt_v5_cpu.py`, `tests/test_krt_v5_gateway_cpu.py`, `tests/test_krt_v5_gpu.py`, `tests/test_krt_v5_fitq2_gpu.py`, `docs/architecture_v5.md`, and `docs/architecture_v5_harness_gateway.md`.
+
+### Fixed
+- **Merged all `v4.0.1` Fixes & Extended to `M = 2..16` Tree Speculative Verification**:
+  - Extended speculative CUDA-Graph KV rebind invalidation (`_kv_bind_gen`, `_bound_kv_sig` pointer verification, and `generate_greedy()` `finally` cleanup) and unified 33-int pinned host ring buffers (`_spec_meta_ring`, `_spec_emb_host`, `_spec_acc_ring`) across both `verify_spec_tree_graph()` and `verify_spec_chain_graph()`, preventing stale KV pool replay and tree/chain mask cross-contamination.
+  - Included `k_krt_gqa_paged_tree_split` `__half` SMEM KV dequantization parity, 16 GB Windows WDDM VRAM spillover guard (`--max-seq 0` auto-sizing + `PagedKvCache.estimate_vram_bytes()`), `prefill_chunk()` OOB guard, drafter reset on `lcp == 0` / `/v1/reset_cache` / `generate_greedy()`, and cross-SM GPU test tolerances.
+
 ## [4.0.1] - 2027-01-01
 
 ### Fixed
@@ -19,9 +40,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Cross-SM GPU Test Assertions (`tests/test_krt_v2_gpu.py`, `tests/test_krt_v4_gpu.py`)**:
   - Aligned `test_krt_v4_gpu.py` random LM-head near-tie verification with `test_krt_v2_gpu.py` (`top1_match or top1_gap < 0.05`) and added a multi-run KV-rebind speculative CUDA-Graph determinism regression test (`[3/3 SPEC_GRAPH REBIND & DETERMINISM]`).
   - Aligned `test_krt_v2_gpu.py` `[5/8 MULTI-4 STREAM-K]` BF16 split-reduction tolerance (`5e-4`, matching 4W-vs-1W) and quantized KV prefill-vs-decode tolerance (`1e-2` for `fp8`/`int8`/`q4`) across 36-SM and 76-SM GPUs.
-
-### License — Full Open-Source Release (Standard MIT License)
-- **Relicensed v4 to the Standard MIT License (`SPDX-License-Identifier: MIT`)**: Removed the `MITNC-1.0` (`MIT + NO CLAUDE`) restriction completely on `v4.0.0` and returned `kumiko-runtime` (CUDA/C++17/Rust/Python source code, Lean 4 formal proofs, lookup tables, figures, and documentation) to the standard OSI-approved **MIT License**.
 
 ## [4.0.0] - 2027-01-01
 

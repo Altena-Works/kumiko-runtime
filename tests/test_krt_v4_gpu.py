@@ -377,6 +377,9 @@ def test_spec_graph_rebind_determinism(ctx: dict, dev: torch.device, lib: ctypes
     rt._spec_prefix_gpu = None
     rt._spec_mask_gpu = None
     rt._spec_toks_gpu = None
+    rt._spec_acc_nodes_gpu = None
+    rt._spec_acc_ring = None
+    rt._spec_acc_ring_idx = 0
 
     cfg = KrtEngineConfigC(
         n_layers=4, hidden_size=H, intermediate_size=inter,

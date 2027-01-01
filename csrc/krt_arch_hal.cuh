@@ -195,6 +195,28 @@ __device__ __forceinline__ void mma_m16n8k16_bf16(
 #endif
 }
 
+// Blackwell sm_120a Native Block-Scaled MXFP4 (e2m1 x e2m1 -> f32) Tensor Core MMA (~700 TOPS on RTX 5070 Ti!)
+// Compiles natively when targeting sm_120a (__CUDA_ARCH_FEAT_SM120_ALL); clean no-op stub on older archs.
+__device__ __forceinline__ void mma_m16n8k64_mxf4_sm120a(
+    float d[4], const uint32_t a[4], const uint32_t b[2], const float c[4],
+    uint32_t sfa = 0x7F7F7F7Fu, uint32_t sfb = 0x7F7F7F7Fu
+) {
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
+    asm volatile(
+        "mma.sync.aligned.kind::mxf4.block_scale.scale_vec::2X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue8m0 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13}, %14, {0, 0}, %15, {0, 0};\n"
+        : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]),
+          "r"(b[0]), "r"(b[1]),
+          "f"(c[0]), "f"(c[1]), "f"(c[2]), "f"(c[3]),
+          "r"(sfa), "r"(sfb)
+    );
+#else
+    (void)a; (void)b; (void)sfa; (void)sfb;
+    d[0] = c[0]; d[1] = c[1]; d[2] = c[2]; d[3] = c[3];
+#endif
+}
+
 __device__ __forceinline__ uint32_t pack_bf16x2_from_f32(float a, float b) {
     __nv_bfloat162 v = __floats2bfloat162_rn(a, b);
     uint32_t u;
@@ -518,9 +540,22 @@ __device__ __forceinline__ void decode_polar_tile_warp_ldg(
     for (int i = 0; i < 16; ++i) ps_w[i] ^= neg_w[i];
 }
 
+// Branchless 2-op ALU broadcast of 4 ps bits -> bit 1 of 4 bytes (Lean 4 Theorem 2; zero SMEM bank conflicts!)
+__device__ __forceinline__ uint32_t swar_spread_ps4_alu(uint32_t ps4) {
+    return ((ps4 & 0xFu) * 0x00408102u) & 0x02020202u;
+}
+
+// Branchless SWAR pack of the 8 (c4 == 15) escape flags in `pk` into bits [0..7] in exact
+// chronological nibble order (b=0..3, hi=0..1 -> bit p = 2*b + hi; Lean 4 Theorem 27).
+__device__ __forceinline__ uint32_t swar_pack_em8_u32(uint32_t pk) {
+    uint32_t m = pk & (pk >> 1) & (pk >> 2) & (pk >> 3) & 0x11111111u;
+    m = (m | (m >> 3)) & 0x03030303u;
+    return (m * 0x01041040u) >> 24;
+}
+
 // Ultra-fast single-plane Polar decode for MODE_D_NP4P1 (ps only, k0=2064):
-//   - Precomputed 16 KB ps_fast_tbl[512 * 2] uint4s: {mask, mv0, mv1, mv2} & {mv3, mv4, dither_pol, popc}
-//   - 74.4% zero-mask words skip loads & PDEP completely; remaining partial words run 15-op shift-only PDEP!
+//   - Precomputed 16 KB ps_fast_tbl[512 * 8]: {mask, mv0, mv1, mv2, mv3, mv4, dither_pol, popc}
+//   - v5: 4-byte scalar mask check first skips 74.4% zero-mask words without 16B uint4 loads!
 //   - Only 1x polar_warp_16384 (zero neg_w[16] registers -> STACK=0!) + constant XOR with Polar(dither & ~mask).
 template<bool FAST_PS>
 __device__ __forceinline__ void decode_polar_ps_only_warp_ldg(
@@ -538,28 +573,29 @@ __device__ __forceinline__ void decode_polar_ps_only_warp_ldg(
         #pragma unroll
         for (int i = 0; i < 16; ++i) {
             int wi = wbase + i;
-            uint4 t0 = __ldg(&tbl4[wi * 2 + 0]); // x=mask, y=mv0, z=mv1, w=mv2
-            if (t0.x == 0u) {
+            uint32_t mask = __ldg(&ps_fast_tbl[wi * 8 + 0]);
+            if (mask == 0u) {
                 ps_w[i] = 0u;
             } else {
                 uint4 t1 = __ldg(&tbl4[wi * 2 + 1]); // x=mv3, y=mv4, z=dither_pol, w=popc
                 uint32_t x = read_u32_unaligned_ldg(g_pol, t1.w);
-                if (t0.x == 0xFFFFFFFFu) {
+                if (mask == 0xFFFFFFFFu) {
                     ps_w[i] = x;
                 } else {
+                    uint4 t0 = __ldg(&tbl4[wi * 2 + 0]); // x=mask, y=mv0, z=mv1, w=mv2
                     x = (x & ~t1.y) | ((x << 16) & t1.y);
                     x = (x & ~t1.x) | ((x <<  8) & t1.x);
                     x = (x & ~t0.w) | ((x <<  4) & t0.w);
                     x = (x & ~t0.z) | ((x <<  2) & t0.z);
                     x = (x & ~t0.y) | ((x <<  1) & t0.y);
-                    ps_w[i] = x & t0.x;
+                    ps_w[i] = x & mask;
                 }
             }
         }
         polar_warp_16384(ps_w, lane);
         #pragma unroll
         for (int i = 0; i < 16; ++i) {
-            ps_w[i] ^= __ldg(&tbl4[(wbase + i) * 2 + 1]).z;
+            ps_w[i] ^= __ldg(&ps_fast_tbl[(wbase + i) * 8 + 6]);
         }
     } else {
         #pragma unroll
@@ -850,8 +886,9 @@ struct LsbNib4Stream {
     }
     __device__ __forceinline__ int read_esc_dk_np4() {
         uint32_t nib = read4();
-        if (__builtin_expect(nib < 8u, 1))  return -16 - (int)nib;
-        if (__builtin_expect(nib < 15u, 1)) return (int)nib - 8;
+        if (__builtin_expect(nib < 15u, 1)) {
+            return (nib & 8u) ? ((int)nib - 8) : (-16 - (int)nib);
+        }
         uint32_t lo = read4();
         uint32_t hi = read4();
         return (int)(int8_t)((hi << 4) | lo) - 15;
@@ -869,6 +906,11 @@ struct WarpStridedNib4Stream {
         cur = 0u;
         left = 0;
     }
+    __device__ __forceinline__ void init_preloaded(const uint32_t* next_lane_ptr, uint32_t first_word) {
+        ptr = next_lane_ptr;
+        cur = first_word;
+        left = 8;
+    }
     __device__ __forceinline__ uint32_t read4() {
         if (left == 0) {
             cur = __ldg(ptr);
@@ -882,8 +924,9 @@ struct WarpStridedNib4Stream {
     }
     __device__ __forceinline__ int read_esc_dk_np4() {
         uint32_t nib = read4();
-        if (__builtin_expect(nib < 8u, 1))  return -16 - (int)nib;
-        if (__builtin_expect(nib < 15u, 1)) return (int)nib - 8;
+        if (__builtin_expect(nib < 15u, 1)) {
+            return (nib & 8u) ? ((int)nib - 8) : (-16 - (int)nib);
+        }
         uint32_t lo = read4();
         uint32_t hi = read4();
         return (int)(int8_t)((hi << 4) | lo) - 15;

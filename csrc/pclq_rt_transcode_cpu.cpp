@@ -1285,6 +1285,245 @@ DLLEXPORT int pclq_rt_repack_g2_to_np4p1_cpu(
 }
 
 // ==============================================================================
+// EXPORT 1D: Zero-Loss In-Memory Repack -> MODE_E_ZP4 (rt_mode == 5, v5)
+// ==============================================================================
+// Eliminates BOTH Polar planes (ps and neg), Huffman LUTs, and inner-loop escapes
+// for low-bit PCLQ (1.50 / 2.00 bpw MODE_B_DUALPS, or MODE_A_G3 / G2):
+//   w = (2 * u - 15) + dw_outlier,  u in [0..15] (4-bit coalesced uint4 nibbles)
+// On real 2.00 bpw weights, 99.995% satisfy |w| <= 15 (dw == 0); the remaining
+// 0.005% (~0.8/tile) are merged and sorted by (gn, gk) into the sparse outlier
+// array for race-free deterministic fixup with 0.000000 archive parity.
+static constexpr uint32_t ZP4_TILE_BYTES = 16u + 16u * 32u * 4u * 4u; // 8208 B (513 * 16B)
+
+DLLEXPORT int pclq_rt_repack_to_zp4_cpu(
+    const uint8_t*  rt_buf_in,
+    const uint32_t* tile_off_in,
+    const uint32_t* info_mask_T,     // [2 * 512]
+    const uint32_t* dither_T,        // [2 * 512]
+    const uint16_t* prefix_popc_T,   // [2 * 512]
+    int in_rt_mode, int is_rle0, int is_rle1, int b_raw,
+    const uint32_t* fast_w0, const uint8_t* fast_l0,
+    const uint32_t* fc0, const uint16_t* fi0, const uint16_t* cl0, const uint32_t* spay0, int ml0,
+    const uint32_t* fast_w1, const uint8_t* fast_l1,
+    const uint32_t* fc1, const uint16_t* fi1, const uint16_t* cl1, const uint32_t* spay1, int ml1,
+    const int32_t*  in_ol_n, const int32_t* in_ol_k, const float* in_ol_dv, int in_n_outliers,
+    int n_kblk, int n_nblk, int blk_k, int blk_n, int k0,
+    uint8_t*        out_buf,
+    uint64_t        out_buf_cap,
+    uint32_t*       out_tile_off_16b,
+    uint64_t*       out_total_bytes,
+    uint32_t*       out_max_tile_bytes,
+    int32_t*        out_ol_n,
+    int32_t*        out_ol_k,
+    float*          out_ol_dv,
+    int             out_ol_cap,
+    int32_t*        out_n_outliers
+) {
+    if (b_raw != 0 || (in_rt_mode != 0 && in_rt_mode != 1 && in_rt_mode != 2)) return -13;
+    const int n_tiles = n_nblk * n_kblk;
+    uint32_t k1_calc = 0u;
+    for (int wi = 0; wi < 512; ++wi) k1_calc += popcnt32(info_mask_T[512 + wi]);
+    const uint32_t pol_cnt_in = ((uint32_t)k0 + k1_calc + 31u) / 32u;
+
+    const uint64_t cur_off = (uint64_t)n_tiles * (uint64_t)ZP4_TILE_BYTES;
+    const uint64_t total_with_guard = cur_off + 16ull;
+    if (out_total_bytes) *out_total_bytes = total_with_guard;
+    if (out_max_tile_bytes) *out_max_tile_bytes = ZP4_TILE_BYTES;
+    if (out_buf != nullptr && total_with_guard > out_buf_cap) return -2;
+
+    if (out_tile_off_16b) {
+        for (int t = 0; t <= n_tiles; ++t) {
+            out_tile_off_16b[t] = (uint32_t)(((uint64_t)t * (uint64_t)ZP4_TILE_BYTES) >> 4);
+        }
+    }
+
+    std::vector<std::vector<OutlierEntry>> tile_ols((size_t)n_tiles);
+
+    #pragma omp parallel for schedule(dynamic, 16)
+    for (int t = 0; t < n_tiles; ++t) {
+        const int nb = t / n_kblk;
+        const int kb = t - nb * n_kblk;
+        const uint8_t* tile_in = rt_buf_in + ((size_t)tile_off_in[t] << 4);
+        float tile_scale = 0.0f;
+        memcpy(&tile_scale, tile_in, 4);
+
+        const uint8_t* lw_in = tile_in + 16;
+        uint32_t lane_end[32];
+        uint32_t acc_w = 0u;
+        for (int l = 0; l < 32; ++l) { acc_w += (uint32_t)lw_in[l]; lane_end[l] = acc_w; }
+
+        const uint32_t* pol_src = reinterpret_cast<const uint32_t*>(tile_in + 48);
+        const uint32_t* ent_src = pol_src + pol_cnt_in;
+
+        uint32_t b0[512], b1[512];
+        for (int wi = 0; wi < 512; ++wi) {
+            uint32_t m0 = info_mask_T[wi];
+            uint32_t bits0 = (m0 != 0u) ? read_bits_lsb_u32(pol_src, (uint32_t)prefix_popc_T[wi], (int)popcnt32(m0)) : 0u;
+            b0[wi] = expand_info_bits(bits0, m0, dither_T[wi]);
+            uint32_t m1 = info_mask_T[512 + wi];
+            uint32_t bits1 = (m1 != 0u) ? read_bits_lsb_u32(pol_src, (uint32_t)k0 + (uint32_t)prefix_popc_T[512 + wi], (int)popcnt32(m1)) : 0u;
+            b1[wi] = expand_info_bits(bits1, m1, dither_T[512 + wi]);
+        }
+        polar_16384_cpu(b0);
+        polar_16384_cpu(b1);
+
+        uint8_t* tile_out = out_buf ? (out_buf + (size_t)t * (size_t)ZP4_TILE_BYTES) : nullptr;
+        uint32_t* nib_dst = tile_out ? reinterpret_cast<uint32_t*>(tile_out + 16) : nullptr;
+        if (tile_out) {
+            memcpy(tile_out, tile_in, 16);
+            uint16_t flags = 0u;
+            memcpy(&flags, tile_in + 4, 2);
+            flags = (uint16_t)((flags & ~7u) | 5u); // rt_mode = 5 (MODE_E_ZP4)
+            uint16_t zero16 = 0u;
+            uint32_t pay32 = ZP4_TILE_BYTES;
+            memcpy(tile_out + 4, &flags, 2);
+            memcpy(tile_out + 6, &zero16, 2);
+            memcpy(tile_out + 8, &pay32, 4);
+        }
+
+        auto& ols = tile_ols[(size_t)t];
+        for (int lane = 0; lane < 32; ++lane) {
+            uint32_t ws = (lane == 0) ? 0u : lane_end[lane - 1];
+            uint32_t we = lane_end[lane];
+            RtMsbReader bsA, bsB;
+            bsA.init(ent_src + ws, +1);
+            bsB.init(ent_src + we, -1);
+
+            int32_t w_int[512];
+            if (in_rt_mode == 0) {
+                for (int w = 0; w < 16; ++w) {
+                    uint32_t pw = b0[lane * 16 + w] ^ b1[lane * 16 + w];
+                    uint32_t nw = b1[lane * 16 + w];
+                    for (int g = 0; g < 8; ++g) {
+                        uint32_t pA = rt_decode_g2_pair(bsA, fast_w0, fc0, fi0, cl0, spay0, ml0, 0);
+                        uint32_t pB = rt_decode_g2_pair(bsB, fast_w0, fc0, fi0, cl0, spay0, ml0, 0);
+                        uint32_t pk = pA | (pB << 16);
+                        uint32_t ps4 = (pw >> (g * 4)) & 0xFu;
+                        uint32_t neg4 = (nw >> (g * 4)) & 0xFu;
+                        pk |= (ps4 * 0x00408102u) & 0x02020202u;
+                        uint32_t nl = (neg4 * 0x00204081u) & 0x01010101u;
+                        pk = (pk ^ (nl * 0xFFu)) + nl;
+                        for (int b = 0; b < 4; ++b) w_int[w * 32 + g * 4 + b] = (int32_t)(int8_t)((pk >> (b * 8)) & 0xFFu);
+                    }
+                }
+            } else if (in_rt_mode == 1) {
+                uint64_t qbufA = 0ull, qbufB = 0ull;
+                int cntA = 0, cntB = 0;
+                for (int w = 0; w < 8; ++w) {
+                    uint32_t pwA = b0[lane * 16 + w] ^ b1[lane * 16 + w];
+                    uint32_t nwA = b1[lane * 16 + w];
+                    uint32_t pwB = b0[lane * 16 + 8 + w] ^ b1[lane * 16 + 8 + w];
+                    uint32_t nwB = b1[lane * 16 + 8 + w];
+                    for (int g = 0; g < 8; ++g) {
+                        while (cntA < 4) { qbufA |= ((uint64_t)rt_decode_g3_triple(bsA, fast_w0, fc0, fi0, cl0, spay0, ml0)) << (cntA * 8); cntA += 3; }
+                        while (cntB < 4) { qbufB |= ((uint64_t)rt_decode_g3_triple(bsB, fast_w0, fc0, fi0, cl0, spay0, ml0)) << (cntB * 8); cntB += 3; }
+                        uint32_t pkA = (uint32_t)(qbufA & 0xFFFFFFFFull); qbufA >>= 32; cntA -= 4;
+                        uint32_t pkB = (uint32_t)(qbufB & 0xFFFFFFFFull); qbufB >>= 32; cntB -= 4;
+                        pkA |= (((pwA >> (g * 4)) & 0xFu) * 0x00408102u) & 0x02020202u;
+                        uint32_t nlA = (((nwA >> (g * 4)) & 0xFu) * 0x00204081u) & 0x01010101u;
+                        pkA = (pkA ^ (nlA * 0xFFu)) + nlA;
+                        pkB |= (((pwB >> (g * 4)) & 0xFu) * 0x00408102u) & 0x02020202u;
+                        uint32_t nlB = (((nwB >> (g * 4)) & 0xFu) * 0x00204081u) & 0x01010101u;
+                        pkB = (pkB ^ (nlB * 0xFFu)) + nlB;
+                        for (int b = 0; b < 4; ++b) {
+                            w_int[w * 32 + g * 4 + b]       = (int32_t)(int8_t)((pkA >> (b * 8)) & 0xFFu);
+                            w_int[256 + w * 32 + g * 4 + b] = (int32_t)(int8_t)((pkB >> (b * 8)) & 0xFFu);
+                        }
+                    }
+                }
+            } else {
+                int n1_l = 0;
+                for (int w = 0; w < 16; ++w) n1_l += (int)popcnt32(b0[lane * 16 + w] ^ b1[lane * 16 + w]);
+                int n0_l = 512 - n1_l;
+                int8_t w0_buf[512], w1_buf[512];
+                rt_decode_mode_b_stream(bsA, n0_l, is_rle0, 0, fast_w0, fast_l0, fc0, fi0, cl0, spay0, ml0, w0_buf);
+                rt_decode_mode_b_stream(bsB, n1_l, is_rle1, 1, fast_w1, fast_l1, fc1, fi1, cl1, spay1, ml1, w1_buf);
+                int i0 = 0, i1 = 0;
+                for (int i = 0; i < 512; ++i) {
+                    int wi = lane * 16 + (i >> 5);
+                    int bi = i & 31;
+                    int ps = (int)(((b0[wi] ^ b1[wi]) >> bi) & 1u);
+                    int neg = (int)((b1[wi] >> bi) & 1u);
+                    int v = ps ? (int)w1_buf[i1++] : (int)w0_buf[i0++];
+                    w_int[i] = neg ? -v : v;
+                }
+            }
+
+            // Pack w_int[512] into coalesced uint4 nibbles u = clamp((w + 15)/2, 0, 15)
+            for (int w = 0; w < 16; ++w) {
+                for (int j = 0; j < 4; ++j) {
+                    uint32_t pack32 = 0u;
+                    for (int b = 0; b < 4; ++b) {
+                        for (int hi = 0; hi < 2; ++hi) {
+                            int idx = j * 8 + hi * 4 + b;
+                            int wv = w_int[w * 32 + idx];
+                            int u;
+                            if (wv < -15) u = 0;
+                            else if (wv > 15) u = 15;
+                            else u = (wv + 15) >> 1;
+                            int w_base = 2 * u - 15;
+                            pack32 |= ((uint32_t)u << (b * 8 + hi * 4));
+                            if (w_base != wv) {
+                                int t_T = lane * 512 + w * 32 + idx;
+                                int in_loc = t_T / blk_k;
+                                int ik_loc = t_T - in_loc * blk_k;
+                                int gn = nb * blk_n + in_loc;
+                                int gk = kb * blk_k + ik_loc;
+                                float dv = (float)wv * tile_scale - (float)w_base * tile_scale;
+                                ols.push_back(OutlierEntry{gn, gk, dv});
+                            }
+                        }
+                    }
+                    if (nib_dst) nib_dst[(w * 32 + lane) * 4 + j] = pack32;
+                }
+            }
+        }
+    }
+    if (out_buf) memset(out_buf + cur_off, 0, 16);
+
+    // Merge incoming archive outliers + ZP4 clamp residuals, sort by (n, k), coalesce duplicates
+    size_t est_ol = (size_t)in_n_outliers;
+    for (int t = 0; t < n_tiles; ++t) est_ol += tile_ols[(size_t)t].size();
+    std::vector<OutlierEntry> all_ol;
+    all_ol.reserve(est_ol);
+    for (int i = 0; i < in_n_outliers; ++i) {
+        all_ol.push_back(OutlierEntry{in_ol_n[i], in_ol_k[i], in_ol_dv[i]});
+    }
+    for (int t = 0; t < n_tiles; ++t) {
+        const auto& v = tile_ols[(size_t)t];
+        all_ol.insert(all_ol.end(), v.begin(), v.end());
+    }
+    std::sort(all_ol.begin(), all_ol.end(), [](const OutlierEntry& a, const OutlierEntry& b) {
+        return (a.n != b.n) ? (a.n < b.n) : (a.k < b.k);
+    });
+    std::vector<OutlierEntry> merged;
+    merged.reserve(all_ol.size());
+    for (const auto& e : all_ol) {
+        if (!merged.empty() && merged.back().n == e.n && merged.back().k == e.k) {
+            merged.back().dv += e.dv;
+        } else {
+            merged.push_back(e);
+        }
+    }
+    std::vector<OutlierEntry> clean;
+    clean.reserve(merged.size());
+    for (const auto& e : merged) {
+        if (e.dv != 0.0f) clean.push_back(e);
+    }
+
+    if (out_n_outliers) *out_n_outliers = (int32_t)clean.size();
+    if (out_ol_n && out_ol_k && out_ol_dv) {
+        if ((int)clean.size() > out_ol_cap) return -3;
+        for (size_t i = 0; i < clean.size(); ++i) {
+            out_ol_n[i] = clean[i].n;
+            out_ol_k[i] = clean[i].k;
+            out_ol_dv[i] = clean[i].dv;
+        }
+    }
+    return 0;
+}
+
+// ==============================================================================
 // EXPORT 2: Decode PCLQ-RT v1/v2 tensor -> FP32 [N, K] (exact SWAR GPU-equivalent)
 // ==============================================================================
 DLLEXPORT int pclq_rt_decode_to_f32_cpu(
@@ -1324,31 +1563,49 @@ DLLEXPORT int pclq_rt_decode_to_f32_cpu(
         uint32_t lane_end[32];
         uint32_t acc_w = 0u;
         for (int l = 0; l < 32; ++l) { acc_w += (uint32_t)lane_words[l]; lane_end[l] = acc_w; }
-        const uint32_t* pol_src  = reinterpret_cast<const uint32_t*>(tile + ((rt_mode == 4) ? 16 : 48));
+        const uint32_t* pol_src  = reinterpret_cast<const uint32_t*>(tile + ((rt_mode == 4 || rt_mode == 5) ? 16 : 48));
         const uint32_t* raw_src  = pol_src + pol_cnt_exact;
         const uint32_t* ent_src  = raw_src + raw_u32_cnt;
 
         uint32_t b0[512], b1[512];
-        for (int wi = 0; wi < 512; ++wi) {
-            uint32_t m0 = info_mask_T[wi];
-            uint32_t bits0 = (m0 != 0u) ? read_bits_lsb_u32(pol_src, (uint32_t)prefix_popc_T[wi], (int)popcnt32(m0)) : 0u;
-            b0[wi] = expand_info_bits(bits0, m0, dither_T[wi]);
+        if (rt_mode != 5) {
+            for (int wi = 0; wi < 512; ++wi) {
+                uint32_t m0 = info_mask_T[wi];
+                uint32_t bits0 = (m0 != 0u) ? read_bits_lsb_u32(pol_src, (uint32_t)prefix_popc_T[wi], (int)popcnt32(m0)) : 0u;
+                b0[wi] = expand_info_bits(bits0, m0, dither_T[wi]);
 
-            if (rt_mode != 4) {
-                uint32_t m1 = info_mask_T[512 + wi];
-                uint32_t bits1 = (m1 != 0u) ? read_bits_lsb_u32(pol_src, (uint32_t)k0 + (uint32_t)prefix_popc_T[512 + wi], (int)popcnt32(m1)) : 0u;
-                b1[wi] = expand_info_bits(bits1, m1, dither_T[512 + wi]);
+                if (rt_mode != 4) {
+                    uint32_t m1 = info_mask_T[512 + wi];
+                    uint32_t bits1 = (m1 != 0u) ? read_bits_lsb_u32(pol_src, (uint32_t)k0 + (uint32_t)prefix_popc_T[512 + wi], (int)popcnt32(m1)) : 0u;
+                    b1[wi] = expand_info_bits(bits1, m1, dither_T[512 + wi]);
+                }
             }
+            polar_16384_cpu(b0);
+            if (rt_mode != 4) polar_16384_cpu(b1);
         }
-        polar_16384_cpu(b0);
-        if (rt_mode != 4) polar_16384_cpu(b1);
 
         for (int lane = 0; lane < 32; ++lane) {
             uint32_t ws = (lane == 0) ? 0u : (uint32_t)lane_end[lane - 1];
             uint32_t we = (uint32_t)lane_end[lane];
 
             int32_t w_int[512];
-            if (rt_mode == 4) {
+            if (rt_mode == 5) {
+                // MODE_E_ZP4: 16B hdr + 8192B uint4 nibbles (ZERO Polar, ZERO escapes!)
+                const uint32_t* nib_src = pol_src;
+                for (int w = 0; w < 16; ++w) {
+                    const uint32_t* q4 = nib_src + (w * 32 + lane) * 4;
+                    for (int j = 0; j < 4; ++j) {
+                        uint32_t pack32 = q4[j];
+                        for (int b = 0; b < 4; ++b) {
+                            for (int hi = 0; hi < 2; ++hi) {
+                                int idx = j * 8 + hi * 4 + b;
+                                int u = (int)((pack32 >> (b * 8 + hi * 4)) & 0xFu);
+                                w_int[w * 32 + idx] = 2 * u - 15;
+                            }
+                        }
+                    }
+                }
+            } else if (rt_mode == 4) {
                 // MODE_D_NP4P1: 16B hdr + 272B ps_polar + 8192B uint4 nibs + warp-interleaved escapes
                 const uint32_t* nib_src = pol_src + NP4P1_POL_PS_U32_CNT;
                 const uint32_t* esc_src = nib_src + (16u * 32u * 4u);

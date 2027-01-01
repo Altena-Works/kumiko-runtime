@@ -37,13 +37,15 @@ jobs:
       - name: Compile-check Python sources
         run: python -m compileall -q krt tests scripts
 
-      - name: Run v2, v3 & v4 CPU test suites and server selftest
+      - name: Run v2, v3, v4 & v5 CPU test suites and server selftest
         env:
           CUDA_VISIBLE_DEVICES: "-1"
         run: |
           python tests/test_krt_v2_cpu.py
           python tests/test_krt_v3_cpu.py
           python tests/test_krt_v4_cpu.py
+          python tests/test_krt_v5_cpu.py
+          python tests/test_krt_v5_gateway_cpu.py
           python -m krt.serve_pclq_openai --selftest
 
   rust-check:
@@ -91,6 +93,8 @@ jobs:
               "tables/pclq_n16k_2p00b.bin",
               "tables/pclq_n16k_3p00b.bin",
               "tables/pclq_n16k_4p00b.bin",
+              "tables/pclq_n16k_5p00b.bin",
+              "tables/pclq_n16k_6p00b.bin",
               "tables/pclq_n16k_8p00b.bin",
           ]
           missing = [p for p in required if not pathlib.Path(p).is_file()]

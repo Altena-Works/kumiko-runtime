@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kumiko-runtime"
-version = "4.0.1"
-description = "Kumiko Runtime (krt) v4: High-throughput cross-GPU PCLQ inference runtime with zero-loss MODE_D_NP4P1, CUDA-Graph speculative verification, 4-stage XOR-swizzled IGEMM, bundled lookup tables, and optional Noesis-Halo v2/v3 O(1) memory"
+version = "5.0.0"
+description = "Kumiko Runtime (krt) v5: High-throughput cross-GPU PCLQ inference runtime with Zero-Polar MODE_E_ZP4, Pure-Bit MODE_F_FITQ2, Zero-Stack MODE_D_NP4P1, fused Tensor Core M=2..16 tree speculative verification, K_STAGE=64 async & zero-unpack prefill, universal multi-protocol gateway + PagedPrefixPool, sm_120a native MXFP4, and 30 Lean 4 proofs"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE", "NOTICE"]
@@ -21,7 +21,7 @@ dependencies = [
 [project.urls]
 Homepage = "https://github.com/Altena-Works/kumiko-runtime"
 Repository = "https://github.com/Altena-Works/kumiko-runtime"
-Documentation = "https://github.com/Altena-Works/kumiko-runtime/blob/main/docs/architecture_v4.md"
+Documentation = "https://github.com/Altena-Works/kumiko-runtime/blob/main/docs/architecture_v5.md"
 Issues = "https://github.com/Altena-Works/kumiko-runtime/issues"
 Changelog = "https://github.com/Altena-Works/kumiko-runtime/blob/main/CHANGELOG.md"
 

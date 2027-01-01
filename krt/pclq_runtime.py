@@ -63,24 +63,31 @@ try:
         detect_noesis_halo_bundle,
     )
     from .krt_speculative import (
+        MultiBranchTreeDrafter,
         NgramPromptDrafter,
+        SpecDraftTree,
         SpecDrafter,
         build_chain_tree_mask,
         verify_draft_chain_greedy,
         verify_draft_chain_greedy_from_preds,
         verify_draft_chain_sampled,
+        verify_draft_tree_greedy_from_preds,
     )
     from .pclq_math import make_s2_signs
     from .pclq_muse_io import MUSE_PROJ_SPECS, ShardWeightLoader
     from .pclq_rt_format import (
         MODE_A_G2,
+        MODE_A_G3,
+        MODE_B_DUALPS,
         MODE_C_BP3E4,
         MODE_D_NP4P1,
+        MODE_E_ZP4,
         build_fast_ps_polar_table,
         build_multisym_g2_lut,
         build_reg_lut32_from_fast_w,
         repack_pclq_rt_g2_to_bp3e4,
         repack_pclq_rt_g2_to_np4p1,
+        repack_pclq_rt_to_zp4,
         transcode_proj_to_pclq_rt,
     )
 except ImportError:
@@ -108,24 +115,31 @@ except ImportError:
         detect_noesis_halo_bundle,
     )
     from krt_speculative import (
+        MultiBranchTreeDrafter,
         NgramPromptDrafter,
+        SpecDraftTree,
         SpecDrafter,
         build_chain_tree_mask,
         verify_draft_chain_greedy,
         verify_draft_chain_greedy_from_preds,
         verify_draft_chain_sampled,
+        verify_draft_tree_greedy_from_preds,
     )
     from pclq_math import make_s2_signs
     from pclq_muse_io import MUSE_PROJ_SPECS, ShardWeightLoader
     from pclq_rt_format import (
         MODE_A_G2,
+        MODE_A_G3,
+        MODE_B_DUALPS,
         MODE_C_BP3E4,
         MODE_D_NP4P1,
+        MODE_E_ZP4,
         build_fast_ps_polar_table,
         build_multisym_g2_lut,
         build_reg_lut32_from_fast_w,
         repack_pclq_rt_g2_to_bp3e4,
         repack_pclq_rt_g2_to_np4p1,
+        repack_pclq_rt_to_zp4,
         transcode_proj_to_pclq_rt,
     )
 
@@ -177,7 +191,24 @@ class PclqSharedScratch:
         need_bf16_unpack: bool = False,
     ):
         self.dev = dev
-        self.max_direct_b = max_direct_b
+        self.max_k = int(max_k)
+        self.max_proj_elems = int(max_proj_elems)
+        self.vocab_size = int(vocab_size)
+        self.hidden_size = int(hidden_size)
+        self.max_direct_b = int(max_direct_b)
+        self.need_bf16_unpack = bool(need_bf16_unpack)
+        self._released = True
+        self.ensure_allocated()
+
+    def ensure_allocated(self) -> None:
+        if not self._released:
+            return
+        dev = self.dev
+        max_direct_b = self.max_direct_b
+        max_k = self.max_k
+        max_proj_elems = self.max_proj_elems
+        vocab_size = self.vocab_size
+        hidden_size = self.hidden_size
         max_kblk = max_k // 64
         self.xq_bat = torch.empty((max_direct_b, max_k), device=dev, dtype=torch.int8)
         self.sc_bat = torch.empty((max_direct_b, max_kblk), device=dev, dtype=torch.float32)
@@ -192,10 +223,33 @@ class PclqSharedScratch:
         self.sk_buf = torch.empty((sk_elems,), device=dev, dtype=torch.float32)
         self.sk_done = torch.zeros((max_nb,), device=dev, dtype=torch.int32)
         self.w_i8 = torch.empty((max_proj_elems,), device=dev, dtype=torch.int8)
-        self.w_bf16 = torch.empty((max_proj_elems if need_bf16_unpack else 0,), device=dev, dtype=torch.bfloat16)
+        self.w_bf16 = torch.empty((max_proj_elems if self.need_bf16_unpack else 0,), device=dev, dtype=torch.bfloat16)
         self.tile_scales = torch.empty((max_proj_elems // 16384 + 64,), device=dev, dtype=torch.float32)
         self._xq_pf = torch.empty((0,), device=dev, dtype=torch.int8)
         self._sc_pf = torch.empty((0,), device=dev, dtype=torch.float32)
+        self._released = False
+
+    def release_unused(self) -> None:
+        """Release heavy scratch buffers once the C++ `KrtEngine` owns its own scratch (~210 MiB VRAM saved)."""
+        if self._released:
+            return
+        dev = self.dev
+        self.xq_bat = torch.empty((0, 0), device=dev, dtype=torch.int8)
+        self.sc_bat = torch.empty((0, 0), device=dev, dtype=torch.float32)
+        self.xq_multi = torch.empty((0,), device=dev, dtype=torch.int8)
+        self.sc_multi = torch.empty((0,), device=dev, dtype=torch.float32)
+        self.lm_xq = torch.empty((0, 0), device=dev, dtype=torch.int8)
+        self.lm_xsc = torch.empty((0,), device=dev, dtype=torch.float32)
+        self.lm_gsum = torch.empty((0, 0), device=dev, dtype=torch.int32)
+        self.logits_bat = torch.empty((0, 0), device=dev, dtype=torch.float32)
+        self.sk_buf = torch.empty((0,), device=dev, dtype=torch.float32)
+        self.sk_done = torch.empty((0,), device=dev, dtype=torch.int32)
+        self.w_i8 = torch.empty((0,), device=dev, dtype=torch.int8)
+        self.w_bf16 = torch.empty((0,), device=dev, dtype=torch.bfloat16)
+        self.tile_scales = torch.empty((0,), device=dev, dtype=torch.float32)
+        self._xq_pf = torch.empty((0,), device=dev, dtype=torch.int8)
+        self._sc_pf = torch.empty((0,), device=dev, dtype=torch.float32)
+        self._released = True
 
     def get_pf_xq(self, m: int, k: int, blk_k: int) -> tuple[torch.Tensor, torch.Tensor]:
         need_x = m * k
@@ -415,6 +469,7 @@ class PclqLinear(nn.Module):
 
     def forward_prepped(self, xq: torch.Tensor, xsc: torch.Tensor, M: int, orig_shape: tuple, device: torch.device) -> torch.Tensor:
         sc = self.scratch
+        sc.ensure_allocated()
         d = self.dec
         stream = torch.cuda.current_stream(device).cuda_stream
         y_out = torch.empty((M, self.out_features), device=device, dtype=torch.bfloat16)
@@ -427,7 +482,7 @@ class PclqLinear(nn.Module):
             )
             return y_out.view(*orig_shape, self.out_features)
 
-        if self.rt_mode in (MODE_C_BP3E4, MODE_D_NP4P1) and M <= 3:
+        if self.rt_mode in (MODE_C_BP3E4, MODE_D_NP4P1, MODE_E_ZP4) and M <= 3:
             for m in range(M):
                 launch_krt_streamk_multi_m1_py(
                     [self], xq[m : m + 1].unsqueeze(0), xsc[m : m + 1].unsqueeze(0), [y_out[m : m + 1]], sc,
@@ -436,7 +491,7 @@ class PclqLinear(nn.Module):
                 )
             return y_out.view(*orig_shape, self.out_features)
 
-        if self.rt_mode not in (MODE_C_BP3E4, MODE_D_NP4P1) and M <= 8 and self.b_raw == 0:
+        if self.rt_mode not in (MODE_C_BP3E4, MODE_D_NP4P1, MODE_E_ZP4) and M <= 8 and self.b_raw == 0:
             self.lib.launch_pclq_mma_m16(
                 self.rt_buf.data_ptr(), self.tile_off_16b.data_ptr(),
                 self.info_mask_T.data_ptr(), self.dither_T.data_ptr(), self.prefix_popc_T.data_ptr(),
@@ -487,6 +542,7 @@ class PclqLinear(nn.Module):
             return y_bf.view(*orig_shape, self.out_features)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        self.scratch.ensure_allocated()
         orig_shape = x.shape[:-1]
         x2d = x.reshape(-1, self.in_features).contiguous()
         M = x2d.shape[0]
@@ -618,6 +674,7 @@ class PclqQuantLMHead(nn.Module):
         )
 
     def forward(self, x: torch.Tensor, apply_cap: bool = True) -> torch.Tensor:
+        self.scratch.ensure_allocated()
         orig_shape = x.shape[:-1]
         x2d = x.reshape(-1, self.in_features).contiguous()
         M = x2d.shape[0]
@@ -1027,6 +1084,7 @@ class KumikoRuntime:
         noesis_halo_config: dict[str, Any] | None = None,
         enable_v3_lattice: bool | str = "auto",
         enable_tier4_index: bool = False,
+        overlay_path: Path | str | None = None,
     ):
         t0 = time.time()
         self.model_dir = Path(model_dir)
@@ -1044,11 +1102,12 @@ class KumikoRuntime:
             if fast_bp3e4 is False or os.environ.get("KRT_DISABLE_BP3E4", "0") == "1":
                 wm = "g2"
             else:
-                wm = "np4p1"
-        if wm not in ("np4p1", "bp3e4", "g2"):
-            raise ValueError(f"Unsupported weight_mode={wm!r}; use auto|np4p1|bp3e4|g2")
+                wm = "auto"
+        if wm not in ("auto", "np4p1", "zp4", "bp3e4", "g2"):
+            raise ValueError(f"Unsupported weight_mode={wm!r}; use auto|np4p1|zp4|bp3e4|g2")
         self.weight_mode = wm
-        self.fast_np4p1 = wm == "np4p1"
+        self.fast_np4p1 = wm in ("auto", "np4p1")
+        self.fast_zp4 = wm in ("auto", "zp4")
         self.fast_bp3e4 = wm == "bp3e4"
         self.noesis_halo_lib = noesis_halo_lib
         self.noesis_halo_config = dict(noesis_halo_config or {})
@@ -1109,15 +1168,19 @@ class KumikoRuntime:
         l00_path = self.model_dir / "layers" / "L00.pt"
         assert l00_path.is_file(), f"Missing PCLQ layer checkpoint: {l00_path}"
         l00_peek = torch.load(l00_path, map_location="cpu", weights_only=False)
-        self.rate = float(l00_peek["rate"])
+        self.rate = float(l00_peek.get("rate", 4.0))
         need_bf16 = self.rate >= 5.5
         del l00_peek
 
-        # Resolve LUT backend (explicit or probed/cached autotune)
-        self._tune_key = f"rate_{self.rate:.2f}_{self.weight_mode}"
+        # Resolve LUT backend (explicit or probed/cached autotune; version-tagged for v5 kernels)
+        self._tune_key = f"rate_{self.rate:.2f}_{self.weight_mode}_v5"
+        default_cps = (
+            24 if (self.fast_zp4 or self.fast_np4p1 or self.fast_bp3e4)
+            else int(self.profile["m1_ctas_per_sm"])
+        )
         if lut_backend in LUT_NAME_TO_ID:
             self.lut_mode = LUT_NAME_TO_ID[lut_backend]
-            self.ctas_per_sm = 24 if (self.fast_np4p1 or self.fast_bp3e4) else int(self.profile["m1_ctas_per_sm"])
+            self.ctas_per_sm = default_cps
         else:
             cached = load_cached_tuning(self.profile, self._tune_key)
             if cached is not None:
@@ -1125,7 +1188,7 @@ class KumikoRuntime:
                 self.ctas_per_sm = int(cached["ctas_per_sm"])
             else:
                 self.lut_mode = int(self.profile["default_lut_backend"])
-                self.ctas_per_sm = 24 if (self.fast_np4p1 or self.fast_bp3e4) else int(self.profile["m1_ctas_per_sm"])
+                self.ctas_per_sm = default_cps
 
         max_proj_elems = self.text_cfg.intermediate_size * self.text_cfg.hidden_size
         self.scratch = PclqSharedScratch(
@@ -1138,12 +1201,22 @@ class KumikoRuntime:
             need_bf16_unpack=need_bf16,
         )
 
-        # Optional continuous scale overlay
+        # Optional continuous scale/polish overlay
         overlay = None
-        ov_p = self.model_dir / "scale_overlay.pt"
-        if ov_p.is_file():
+        overlay_tag = None
+        if overlay_path is not None:
+            ov_p = Path(overlay_path)
+            if not ov_p.is_file():
+                raise FileNotFoundError(f"Requested overlay_path not found: {ov_p}")
             overlay = torch.load(ov_p, map_location="cpu", weights_only=False)
+            overlay_tag = ov_p.stem
+        else:
+            ov_p = self.model_dir / "scale_overlay.pt"
+            if ov_p.is_file():
+                overlay = torch.load(ov_p, map_location="cpu", weights_only=False)
+                overlay_tag = "overlay"
         self.has_scale_overlay = overlay is not None
+        self.overlay_tag = overlay_tag
 
         loader = ShardWeightLoader(base_bf16_dir)
         embed_cpu = loader.get_tensor("model.language_model.embed_tokens.weight").to(torch.bfloat16).contiguous()
@@ -1170,7 +1243,7 @@ class KumikoRuntime:
         del lm_cpu
         loader.close()
 
-        rt_cache_dir = self.model_dir / ("rt_cache_overlay" if self.has_scale_overlay else "rt_cache")
+        rt_cache_dir = self.model_dir / (f"rt_cache_{self.overlay_tag}" if self.has_scale_overlay else "rt_cache")
         if cache_rt_to_disk:
             rt_cache_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1183,7 +1256,13 @@ class KumikoRuntime:
                 rt_layer = torch.load(rt_file, map_location="cpu", weights_only=False)
             else:
                 ld_layer = torch.load(self.model_dir / "layers" / f"L{li:02d}.pt", map_location="cpu", weights_only=False)
-                ly_ov = overlay["layers"][li] if (overlay is not None and li in overlay.get("layers", {})) else None
+                ov_layers = overlay.get("layers") if overlay is not None else None
+                if isinstance(ov_layers, (list, tuple)):
+                    ly_ov = ov_layers[li] if li < len(ov_layers) else None
+                elif isinstance(ov_layers, dict):
+                    ly_ov = ov_layers.get(li, ov_layers.get(str(li)))
+                else:
+                    ly_ov = None
                 rt_projs = {
                     k: transcode_proj_to_pclq_rt(
                         pd, verify=False,
@@ -1205,10 +1284,15 @@ class KumikoRuntime:
             projs_li = []
             for blk, pn in MUSE_PROJ_SPECS:
                 rp = rt_layer["projs"][f"{blk}.{pn}"]
-                if self.fast_np4p1 and int(rp["rt_mode"]) == MODE_A_G2 and int(rp["b_raw"]) == 0:
+                rm_in = int(rp["rt_mode"])
+                if self.weight_mode == "zp4" and int(rp["b_raw"]) == 0 and rm_in in (MODE_A_G2, MODE_A_G3, MODE_B_DUALPS):
+                    rp = repack_pclq_rt_to_zp4(rp, verify=False)
+                elif self.fast_zp4 and rm_in == MODE_B_DUALPS and int(rp["b_raw"]) == 0 and self.profile["vram_tier"] <= 1:
+                    rp = repack_pclq_rt_to_zp4(rp, verify=False)
+                elif self.fast_np4p1 and rm_in == MODE_A_G2 and int(rp["b_raw"]) == 0:
                     self.const_pool.get_fast_ps_tbl(rp)
                     rp = repack_pclq_rt_g2_to_np4p1(rp, verify=False)
-                elif self.fast_bp3e4 and int(rp["rt_mode"]) == MODE_A_G2 and int(rp["b_raw"]) == 0:
+                elif self.fast_bp3e4 and rm_in == MODE_A_G2 and int(rp["b_raw"]) == 0:
                     rp = repack_pclq_rt_g2_to_bp3e4(rp, verify=False)
                 projs_li.append(
                     PclqLinear(
@@ -1224,6 +1308,12 @@ class KumikoRuntime:
         # Optional 20-ms first-run micro-autotuner for LUT backend / occupancy on unseen GPUs
         if autotune and lut_backend == "auto" and load_cached_tuning(self.profile, self._tune_key) is None:
             self._run_micro_autotuner()
+
+        # Release duplicate Python-side scratch (~210 MiB) before creating the C++ Layer Engine
+        # so 16 GB GPUs keep comfortable WDDM headroom (re-allocates lazily if PclqLinear is invoked directly).
+        self.scratch.release_unused()
+        if dev.type == "cuda":
+            torch.cuda.empty_cache()
 
         # Build Pure C++/CUDA Layer Engine handle
         self._engine_handle: int | None = None
@@ -1241,6 +1331,9 @@ class KumikoRuntime:
         self._spec_prefix_gpu: torch.Tensor | None = None
         self._spec_mask_gpu: torch.Tensor | None = None
         self._spec_toks_gpu: torch.Tensor | None = None
+        self._spec_acc_nodes_gpu: torch.Tensor | None = None
+        self._spec_acc_ring: torch.Tensor | None = None
+        self._spec_acc_ring_idx: int = 0
 
         gc.collect()
         torch.cuda.empty_cache()
@@ -1248,11 +1341,12 @@ class KumikoRuntime:
         self.vram_gb = round(torch.cuda.memory_allocated(dev) / (1024**3), 3)
         p0_mode = self.layer_projs[0][0].rt_mode if self.layer_projs else -1
         mode_tag = (
-            "np4p1" if p0_mode == MODE_D_NP4P1
-            else ("bp3e4" if p0_mode == MODE_C_BP3E4 else LUT_ID_TO_NAME.get(self.lut_mode, self.lut_mode))
+            "zp4" if p0_mode == MODE_E_ZP4
+            else ("np4p1" if p0_mode == MODE_D_NP4P1
+                  else ("bp3e4" if p0_mode == MODE_C_BP3E4 else LUT_ID_TO_NAME.get(self.lut_mode, self.lut_mode)))
         )
         print(
-            f"[krt v4] Loaded {self.model_dir.name} ({self.rate:.2f}b) on {self.profile['gpu_name']} "
+            f"[krt v5] Loaded {self.model_dir.name} ({self.rate:.2f}b) on {self.profile['gpu_name']} "
             f"(sm_{self.profile['cc']}, {self.profile['num_sms']} SMs, L2={self.profile['l2_bytes']//(1024**2)} MiB) "
             f"in {self.load_s:.1f}s | VRAM={self.vram_gb:.2f} GB | mem={self.memory_mode} kv={self.kv_dtype} "
             f"lm={self.lm_head_dtype} mode={mode_tag} cps={self.ctas_per_sm} pf_chunk={self.max_prefill_chunk} "
@@ -1268,7 +1362,7 @@ class KumikoRuntime:
         best_cfg = (self.lut_mode, self.ctas_per_sm)
         ev0 = torch.cuda.Event(enable_timing=True)
         ev1 = torch.cuda.Event(enable_timing=True)
-        if probe_proj.rt_mode in (MODE_C_BP3E4, MODE_D_NP4P1):
+        if probe_proj.rt_mode in (MODE_C_BP3E4, MODE_D_NP4P1, MODE_E_ZP4):
             sweep = [(4, cps) for cps in (16, 20, 24, 28, 32)]
         else:
             sweep = [(lm, cps) for lm in (0, 2, 3, 4, 5, 6) for cps in ((2, 3, 4) if lm < 4 else (8, 12, 16))]
@@ -1598,20 +1692,132 @@ class KumikoRuntime:
 
     def _ensure_spec_buffers(self) -> None:
         if self._spec_emb_buf is None:
-            self._spec_emb_buf = torch.zeros((8, self.text_cfg.hidden_size), device=self.dev, dtype=torch.bfloat16)
+            self._spec_emb_buf = torch.zeros((16, self.text_cfg.hidden_size), device=self.dev, dtype=torch.bfloat16)
             if not self.embed_on_gpu:
-                self._spec_emb_host = torch.zeros((8, 8, self.text_cfg.hidden_size), dtype=torch.bfloat16).pin_memory()
-            # Contiguous 9-int GPU buffer + 32-slot pinned host ring: [prefix_len, pos_0..pos_7]
-            self._spec_meta_gpu = torch.zeros((9,), device=self.dev, dtype=torch.int32)
-            self._spec_meta_ring = torch.zeros((32, 9), dtype=torch.int32).pin_memory()
+                self._spec_emb_host = torch.zeros((8, 16, self.text_cfg.hidden_size), dtype=torch.bfloat16).pin_memory()
+            # Contiguous 33-int GPU buffer + 32-slot pinned host ring: [prefix_len, pos_0..pos_15, mask_0..mask_15]
+            self._spec_meta_gpu = torch.zeros((33,), device=self.dev, dtype=torch.int32)
+            self._spec_meta_ring = torch.zeros((32, 33), dtype=torch.int32).pin_memory()
             self._spec_meta_ring_idx = 0
             self._spec_prefix_gpu = self._spec_meta_gpu[0:1]
-            self._spec_pos_gpu = self._spec_meta_gpu[1:9]
-            # Chain tree mask [(1 << (i+1)) - 1] is invariant for all M <= 8
-            self._spec_mask_gpu = torch.tensor(
-                [(1 << (i + 1)) - 1 for i in range(8)], device=self.dev, dtype=torch.int32
+            self._spec_pos_gpu = self._spec_meta_gpu[1:17]
+            self._spec_mask_gpu = self._spec_meta_gpu[17:33]
+            self._spec_toks_gpu = torch.zeros((16,), device=self.dev, dtype=torch.int32)
+            self._spec_acc_nodes_gpu = torch.zeros((16,), device=self.dev, dtype=torch.int32)
+            self._spec_acc_ring = torch.zeros((32, 16), dtype=torch.int32).pin_memory()
+            self._spec_acc_ring_idx = 0
+
+    @torch.no_grad()
+    def verify_spec_tree_graph(
+        self,
+        tree: SpecDraftTree,
+        cur_pos: int,
+        kv_cache: PagedKvCache,
+        out_logits_m: torch.Tensor,
+        greedy: bool = True,
+    ) -> tuple[list[int], int]:
+        """
+        CUDA-Graph-accelerated fused M=2..16 branching speculative tree verification (v5).
+        Reuses the same per-M CUDA Graph as chain verify; compacts non-contiguous accepted
+        KV slots in-place via `krt_engine_compact_kv_slots` only when an alternate branch wins!
+        """
+        m = len(tree.token_ids)
+        assert 2 <= m <= 16 and hasattr(self.lib, "krt_engine_spec_step")
+        kv_sig = self._kv_cache_signature(kv_cache)
+        if getattr(self, "_bound_kv_sig", None) != kv_sig:
+            self.bind_kv_cache(kv_cache)
+
+        self._ensure_spec_buffers()
+        assert self._spec_emb_buf is not None and self._spec_pos_gpu is not None
+        assert self._spec_prefix_gpu is not None and self._spec_mask_gpu is not None and self._spec_toks_gpu is not None
+        assert self._spec_meta_gpu is not None and self._spec_meta_ring is not None
+        assert self._spec_acc_nodes_gpu is not None and self._spec_acc_ring is not None
+
+        slot = self._spec_meta_ring_idx
+        self._spec_meta_ring_idx = (slot + 1) & 31
+        if self.embed_on_gpu:
+            self.fetch_embed_async(tree.token_ids, self._spec_emb_buf[:m])
+        else:
+            assert self._spec_emb_host is not None
+            emb_host_slot = self._spec_emb_host[slot & 7]
+            for i, tid in enumerate(tree.token_ids):
+                emb_host_slot[i].copy_(self.embed_w[tid])
+            self._spec_emb_buf[:m].copy_(emb_host_slot[:m], non_blocking=True)
+
+        meta_row = self._spec_meta_ring[slot]
+        meta_row[0] = int(cur_pos)
+        for i in range(m):
+            meta_row[1 + i] = int(cur_pos) + int(tree.depths[i])
+            meta_row[17 + i] = int(tree.tree_masks[i])
+        self._spec_meta_gpu.copy_(meta_row, non_blocking=True)
+
+        gkey = (self._kv_bind_gen, kv_cache.block_table.data_ptr(), out_logits_m.data_ptr(), m)
+        if self.use_cuda_graph:
+            if gkey not in self._spec_graphs:
+                if len(self._spec_graphs) >= 16:
+                    self._spec_graphs.clear()
+                def _run_spec():
+                    st = torch.cuda.current_stream(self.dev).cuda_stream
+                    self.lib.krt_engine_spec_step(
+                        self._engine_handle,
+                        self._spec_emb_buf.data_ptr(),
+                        m,
+                        kv_cache.block_table.data_ptr(),
+                        self._spec_pos_gpu.data_ptr(),
+                        self._spec_prefix_gpu.data_ptr(),
+                        self._spec_mask_gpu.data_ptr(),
+                        out_logits_m.data_ptr(),
+                        self._spec_toks_gpu.data_ptr(),
+                        st,
+                    )
+                s = torch.cuda.Stream(device=self.dev)
+                s.wait_stream(torch.cuda.current_stream(self.dev))
+                with torch.cuda.stream(s):
+                    _run_spec()
+                torch.cuda.current_stream(self.dev).wait_stream(s)
+                torch.cuda.synchronize(self.dev)
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g):
+                    _run_spec()
+                torch.cuda.synchronize(self.dev)
+                self._spec_graphs[gkey] = g
+            else:
+                self._spec_graphs[gkey].replay()
+        else:
+            st = torch.cuda.current_stream(self.dev).cuda_stream
+            self.lib.krt_engine_spec_step(
+                self._engine_handle,
+                self._spec_emb_buf.data_ptr(),
+                m,
+                kv_cache.block_table.data_ptr(),
+                self._spec_pos_gpu.data_ptr(),
+                self._spec_prefix_gpu.data_ptr(),
+                self._spec_mask_gpu.data_ptr(),
+                out_logits_m.data_ptr(),
+                self._spec_toks_gpu.data_ptr(),
+                st,
             )
-            self._spec_toks_gpu = torch.zeros((8,), device=self.dev, dtype=torch.int32)
+
+        preds = self._spec_toks_gpu[:m].tolist() if greedy else out_logits_m[:m].argmax(dim=-1).tolist()
+        out_toks, acc_nodes, n_acc = verify_draft_tree_greedy_from_preds(preds, tree)
+        if any(node != idx for idx, node in enumerate(acc_nodes)) and hasattr(self.lib, "krt_engine_compact_kv_slots"):
+            n_a = len(acc_nodes)
+            acc_slot = self._spec_acc_ring_idx
+            self._spec_acc_ring_idx = (acc_slot + 1) & 31
+            acc_row = self._spec_acc_ring[acc_slot]
+            for i, nid in enumerate(acc_nodes):
+                acc_row[i] = int(nid)
+            self._spec_acc_nodes_gpu[:n_a].copy_(acc_row[:n_a], non_blocking=True)
+            st = torch.cuda.current_stream(self.dev).cuda_stream
+            self.lib.krt_engine_compact_kv_slots(
+                self._engine_handle,
+                kv_cache.block_table.data_ptr(),
+                int(cur_pos),
+                self._spec_acc_nodes_gpu.data_ptr(),
+                int(n_a),
+                st,
+            )
+        return out_toks, n_acc
 
     @torch.no_grad()
     def verify_spec_chain_graph(
@@ -1624,13 +1830,13 @@ class KumikoRuntime:
         greedy: bool = False,
     ) -> torch.Tensor | list[int]:
         """
-        CUDA-Graph-accelerated fused M=2..8 speculative chain verification.
-        Reads/decodes NP4P1 weights ONCE per forward pass and uses Split-KV Tree Attention.
-        When `greedy=True`, returns the `M` GPU-argmax token IDs directly (32B H2D vs 4.8MB logits).
+        CUDA-Graph-accelerated fused M=2..16 speculative chain verification.
+        Reads/decodes NP4P1 or ZP4 weights ONCE per forward pass and uses Split-KV Tree Attention.
+        When `greedy=True`, returns the `M` GPU-argmax token IDs directly (64B H2D vs 9.6MB logits).
         """
         toks = [cur_tok] + list(draft_ids)
         m = len(toks)
-        if not (2 <= m <= 8 and hasattr(self.lib, "krt_engine_spec_step")):
+        if not (2 <= m <= 16 and hasattr(self.lib, "krt_engine_spec_step")):
             lg = self.verify_spec_chain(cur_tok, draft_ids, cur_pos, kv_cache, out_logits_m)
             return lg.argmax(dim=-1).tolist() if greedy else lg
 
@@ -1659,7 +1865,8 @@ class KumikoRuntime:
         meta_row[0] = int(cur_pos)
         for i in range(m):
             meta_row[1 + i] = int(cur_pos) + i
-        self._spec_meta_gpu[: 1 + m].copy_(meta_row[: 1 + m], non_blocking=True)
+            meta_row[17 + i] = (1 << (i + 1)) - 1
+        self._spec_meta_gpu.copy_(meta_row, non_blocking=True)
 
         gkey = (self._kv_bind_gen, kv_cache.block_table.data_ptr(), out_logits_m.data_ptr(), m)
         if self.use_cuda_graph:
@@ -1779,7 +1986,8 @@ class KumikoRuntime:
 
             emb_buf = torch.zeros((1, self.text_cfg.hidden_size), device=self.dev, dtype=torch.bfloat16)
             out_tok_gpu = torch.zeros((1,), device=self.dev, dtype=torch.int32)
-            spec_logits = torch.empty((max_draft + 1, self.text_cfg.vocab_size), device=self.dev, dtype=torch.float32) if drafter is not None else None
+            spec_max_m = min(16, max(max_draft + 1, 16 if hasattr(drafter, "propose_tree") else (max_draft + 1)))
+            spec_logits = torch.empty((spec_max_m, self.text_cfg.vocab_size), device=self.dev, dtype=torch.float32) if drafter is not None else None
 
             def _dec_step_c():
                 st = torch.cuda.current_stream(self.dev).cuda_stream
@@ -1813,10 +2021,13 @@ class KumikoRuntime:
             while len(gen) < max_new_tokens:
                 if next_tok in self.eos_ids or cur_pos >= eff_max_seq - 1:
                     break
-                draft = drafter.propose(full_ctx, max_draft=min(max_draft, eff_max_seq - cur_pos - 2, max_new_tokens - len(gen))) if drafter is not None else []
-                if draft and spec_logits is not None:
-                    preds_m = self.verify_spec_chain_graph(next_tok, draft, cur_pos, kv_cache, spec_logits, greedy=True)
-                    new_toks, n_acc = verify_draft_chain_greedy_from_preds(preds_m, draft)
+                rem_budget = min(eff_max_seq - cur_pos - 2, max_new_tokens - len(gen))
+                if drafter is not None and spec_logits is not None and hasattr(drafter, "propose_tree") and rem_budget >= 2:
+                    tree = drafter.propose_tree(full_ctx, max_nodes=min(16, rem_budget + 1), max_depth=min(max_draft, rem_budget))
+                else:
+                    tree = None
+                if tree is not None and spec_logits is not None:
+                    new_toks, n_acc = self.verify_spec_tree_graph(tree, cur_pos, kv_cache, spec_logits, greedy=True)
                     spec_steps += 1
                     spec_accepted += n_acc
                     for t in new_toks:
@@ -1827,16 +2038,30 @@ class KumikoRuntime:
                         if t in self.eos_ids or len(gen) >= max_new_tokens or cur_pos >= eff_max_seq - 1:
                             break
                 else:
-                    self.fetch_embed_async(next_tok, emb_buf)
-                    kv_cache.set_pos_len_async(cur_pos, cur_pos + 1)
-                    if graph is not None:
-                        graph.replay()
+                    draft = drafter.propose(full_ctx, max_draft=min(max_draft, rem_budget)) if (drafter is not None and rem_budget >= 1) else []
+                    if draft and spec_logits is not None:
+                        preds_m = self.verify_spec_chain_graph(next_tok, draft, cur_pos, kv_cache, spec_logits, greedy=True)
+                        new_toks, n_acc = verify_draft_chain_greedy_from_preds(preds_m, draft)
+                        spec_steps += 1
+                        spec_accepted += n_acc
+                        for t in new_toks:
+                            gen.append(t)
+                            full_ctx.append(t)
+                            cur_pos += 1
+                            next_tok = t
+                            if t in self.eos_ids or len(gen) >= max_new_tokens or cur_pos >= eff_max_seq - 1:
+                                break
                     else:
-                        _dec_step_c()
-                    next_tok = int(out_tok_gpu.item())
-                    gen.append(next_tok)
-                    full_ctx.append(next_tok)
-                    cur_pos += 1
+                        self.fetch_embed_async(next_tok, emb_buf)
+                        kv_cache.set_pos_len_async(cur_pos, cur_pos + 1)
+                        if graph is not None:
+                            graph.replay()
+                        else:
+                            _dec_step_c()
+                        next_tok = int(out_tok_gpu.item())
+                        gen.append(next_tok)
+                        full_ctx.append(next_tok)
+                        cur_pos += 1
 
             torch.cuda.synchronize(self.dev)
             dt_dec = time.perf_counter() - t_dec0

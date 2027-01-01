@@ -2,7 +2,7 @@ cff-version: 1.2.0
 title: "Kumiko Runtime (krt)"
 message: "If you use Kumiko Runtime or Polar-Coded Lattice Quantization (PCLQ) in your research or software, please cite this repository and the PCLQ preprint."
 type: software
-version: "4.0.1"
+version: "5.0.0"
 date-released: "2027-01-01"
 repository-code: "https://github.com/Altena-Works/kumiko-runtime"
 url: "https://github.com/Altena-Works/kumiko-runtime"

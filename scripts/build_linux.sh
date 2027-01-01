@@ -17,12 +17,12 @@ if [[ -n "${KRT_GENCODE:-}" ]]; then
 elif [[ -n "${CUDA_ARCH:-}" ]]; then
   GENCODE_FLAGS="-arch=${CUDA_ARCH}"
 else
-  GENCODE_FLAGS="-gencode arch=compute_80,code=sm_80 -gencode arch=compute_86,code=sm_86 -gencode arch=compute_89,code=sm_89 -gencode arch=compute_90a,code=sm_90a -gencode arch=compute_120,code=sm_120 -gencode arch=compute_80,code=compute_80"
+  GENCODE_FLAGS="-gencode arch=compute_80,code=sm_80 -gencode arch=compute_86,code=sm_86 -gencode arch=compute_89,code=sm_89 -gencode arch=compute_90a,code=sm_90a -gencode arch=compute_120a,code=sm_120a -gencode arch=compute_80,code=compute_80"
 fi
 
 echo "[2/2] Building libkrt_cuda.so (${GENCODE_FLAGS})..."
 # shellcheck disable=SC2086
-"${NVCC}" -O3 --use_fast_math --extended-lambda -std=c++17 ${GENCODE_FLAGS} \
+"${NVCC}" -O3 --use_fast_math --extended-lambda --threads 0 -std=c++17 ${GENCODE_FLAGS} \
   --shared -Xcompiler -fPIC --ptxas-options=-v -I"${ROOT}/csrc" \
   -o "${ROOT}/build/libkrt_cuda.so" \
   "${ROOT}/csrc/krt_kernels.cu"
@@ -46,4 +46,4 @@ if [[ -n "${NOESIS_HALO_DIR:-}" ]]; then
   fi
 fi
 
-echo "[BUILD OK] Kumiko Runtime (krt) v4 artifacts written to ${ROOT}/build/"
+echo "[BUILD OK] Kumiko Runtime (krt) v5 artifacts written to ${ROOT}/build/"

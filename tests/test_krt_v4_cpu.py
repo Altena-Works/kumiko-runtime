@@ -77,7 +77,7 @@ def _polar_16384_np(v_in: np.ndarray) -> np.ndarray:
 
 
 def test_bundled_tables_and_fallback() -> None:
-    rates = (1.50, 2.00, 3.00, 4.00, 8.00)
+    rates = (1.50, 2.00, 3.00, 4.00, 5.00, 6.00, 8.00)
     for r in rates:
         p = resolve_table_path(r)
         assert p.is_file() and p.parent.resolve() == DEFAULT_TABLES_DIR.resolve(), f"Unexpected table path for {r}: {p}"
@@ -104,7 +104,7 @@ def test_bundled_tables_and_fallback() -> None:
             raise AssertionError("Expected FileNotFoundError for missing rate 6.5")
         except FileNotFoundError:
             pass
-    print("  [1/5 BUNDLED TABLES] All 5 rates (1.50..8.00 bpw) + fallback_dirs PASS!", flush=True)
+    print("  [1/5 BUNDLED TABLES] All 7 rates (1.50..8.00 bpw) + fallback_dirs PASS!", flush=True)
 
 
 def test_fast_ps_polar_table_exactness() -> None:

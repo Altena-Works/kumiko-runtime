@@ -302,6 +302,17 @@ def load_krt_cuda_lib() -> ctypes.CDLL:
             lib.krt_engine_set_ps_fast_table.restype = ci
         if hasattr(lib, "krt_engine_spec_step"):
             lib.krt_engine_spec_step.argtypes = [vp, vp, ci, vp, vp, vp, vp, vp, vp, vp]
+        if hasattr(lib, "krt_engine_compact_kv_slots"):
+            lib.krt_engine_compact_kv_slots.argtypes = [vp, vp, ci, vp, ci, vp]
+        if hasattr(lib, "launch_krt_quant_bf16_to_mxfp4_e2m1"):
+            lib.launch_krt_quant_bf16_to_mxfp4_e2m1.argtypes = [vp, vp, vp, ci, ci, ci, vp]
+        if hasattr(lib, "launch_krt_mxfp4_gemm_bf16"):
+            lib.launch_krt_mxfp4_gemm_bf16.argtypes = [vp, vp, vp, vp, vp, vp, ci, ci, ci, ci, vp]
+            lib.launch_krt_mxfp4_gemm_bf16.restype = ci
+        if hasattr(lib, "launch_krt_igemm_v5_fused_zp4"):
+            lib.launch_krt_igemm_v5_fused_zp4.argtypes = [vp, vp, vp, vp, vp, vp, ci, ci, ci, ci, vp]
+        if hasattr(lib, "launch_krt_igemm_v5_fused_fitq2"):
+            lib.launch_krt_igemm_v5_fused_fitq2.argtypes = [vp, vp, vp, vp, vp, vp, ci, ci, ci, ci, vp]
         if hasattr(lib, "krt_engine_forward_batch_v3"):
             lib.krt_engine_forward_batch_v3.argtypes = [
                 vp, vp, ci, vp, vp, vp, vp, ci, ci, ci, ci, ci, ci, vp, ci, vp,

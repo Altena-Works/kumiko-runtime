@@ -35,7 +35,7 @@ def main() -> None:
     ap.add_argument("--kv-dtype", type=str, default="fp8", choices=["bf16", "fp8", "int8", "q4"])
     ap.add_argument("--lm-head-dtype", type=str, default="q4", choices=["q4", "int8"])
     ap.add_argument("--lut-backend", type=str, default="auto", choices=["auto", "smem", "regl0", "l1tex", "dual", "4w_smem", "4w_l1tex", "4w_dual"])
-    ap.add_argument("--weight-mode", type=str, default="auto", choices=["auto", "np4p1", "bp3e4", "g2"])
+    ap.add_argument("--weight-mode", type=str, default="auto", choices=["auto", "np4p1", "zp4", "bp3e4", "g2"])
     ap.add_argument("--speculative", type=str, default="none", choices=["none", "ngram"])
     ap.add_argument("--sparse-kv-topk", type=int, default=0)
     ap.add_argument("--max-new-tokens", type=int, default=128)

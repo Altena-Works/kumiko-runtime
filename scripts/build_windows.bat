@@ -31,18 +31,18 @@ echo [1/2] Building pclq_rt_cpu.dll (MSVC C++17 + OpenMP)...
 cl /nologo /O2 /openmp /std:c++17 /LD /EHsc /Fo:"%ROOT%\build\pclq_rt_transcode_cpu.obj" /Fe:"%ROOT%\build\pclq_rt_cpu.dll" "%ROOT%\csrc\pclq_rt_transcode_cpu.cpp"
 if %errorlevel% neq 0 exit /b %errorlevel%
 
-:: Default: portable multi-arch fatbin across Ampere (sm_80/86), Ada (sm_89), Hopper (sm_90a), Blackwell (sm_120) + PTX forward-compat
-:: Override with e.g. set KRT_GENCODE=-arch=sm_120 for fast single-arch dev builds
+:: Default: portable multi-arch fatbin across Ampere (sm_80/86), Ada (sm_89), Hopper (sm_90a), Blackwell (sm_120a) + PTX forward-compat
+:: Override with e.g. set KRT_GENCODE=-arch=sm_120a for fast single-arch dev builds
 if not defined KRT_GENCODE (
     if defined CUDA_ARCH (
         set "KRT_GENCODE=-arch=%CUDA_ARCH%"
     ) else (
-        set "KRT_GENCODE=-gencode arch=compute_80,code=sm_80 -gencode arch=compute_86,code=sm_86 -gencode arch=compute_89,code=sm_89 -gencode arch=compute_90a,code=sm_90a -gencode arch=compute_120,code=sm_120 -gencode arch=compute_80,code=compute_80"
+        set "KRT_GENCODE=-gencode arch=compute_80,code=sm_80 -gencode arch=compute_86,code=sm_86 -gencode arch=compute_89,code=sm_89 -gencode arch=compute_90a,code=sm_90a -gencode arch=compute_120a,code=sm_120a -gencode arch=compute_80,code=compute_80"
     )
 )
 
 echo [2/2] Building krt_cuda.dll (%KRT_GENCODE%)...
-"%NVCC%" -O3 --use_fast_math --extended-lambda -std=c++17 %KRT_GENCODE% --shared --ptxas-options=-v -I"%ROOT%\csrc" -o "%ROOT%\build\krt_cuda.dll" "%ROOT%\csrc\krt_kernels.cu"
+"%NVCC%" -O3 --use_fast_math --extended-lambda --threads 0 -std=c++17 %KRT_GENCODE% --shared --ptxas-options=-v -I"%ROOT%\csrc" -o "%ROOT%\build\krt_cuda.dll" "%ROOT%\csrc\krt_kernels.cu"
 if %errorlevel% neq 0 exit /b %errorlevel%
 
 if defined NOESIS_HALO_DIR (
@@ -57,4 +57,4 @@ if defined NOESIS_HALO_DIR (
     )
 )
 
-echo [BUILD OK] Kumiko Runtime (krt) v4 artifacts written to %ROOT%\build\
+echo [BUILD OK] Kumiko Runtime (krt) v5 artifacts written to %ROOT%\build\

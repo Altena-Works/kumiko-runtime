@@ -164,7 +164,11 @@ __global__ void k_krt_qknorm_rope_paged_kv_write(
     if (m >= M) return;
     const int lane = threadIdx.x;
     const int pos = (pos_ids != nullptr) ? pos_ids[m] : (pos_gpu[0] + m);
-    const int kv_pos = (kv_slots != nullptr) ? kv_slots[m] : ((ring_cap > 0) ? (pos % ring_cap) : pos);
+    // When both pos_ids and pos_gpu are supplied (speculative tree verify), RoPE uses exact tree
+    // depth `pos_ids[m]` while KV writes to unique sequential draft slot `pos_gpu[0] + m` so
+    // sibling branches never collide!
+    const int base_kv_pos = (pos_ids != nullptr && pos_gpu != nullptr) ? (pos_gpu[0] + m) : pos;
+    const int kv_pos = (kv_slots != nullptr) ? kv_slots[m] : ((ring_cap > 0) ? (base_kv_pos % ring_cap) : base_kv_pos);
     const int half_d = head_dim >> 1;
 
     __shared__ float s_vec[256];
@@ -1582,4 +1586,92 @@ static inline void krt_dispatch_gqa_halo_desk_prefill(
         else                                     KRT_HALO_DESK_CASE(KRT_KV_Q4, 256);
     }
     #undef KRT_HALO_DESK_CASE
+}
+
+// ==============================================================================
+// 6. v5 Zero-Requantization Branching Speculative Tree KV Slot Compaction
+// ==============================================================================
+// Copies accepted non-contiguous draft tree KV slots `prefix_len + src_nodes[k]`
+// to contiguous slots `prefix_len + k` (`k = 0..n_acc-1`) in ascending order.
+// Safe in-place (0 temp buffer, bit-exact raw KV bytes + scales) whenever
+// `src_nodes[k] >= k` (guaranteed by topological parent < child tree ordering;
+// proven in Lean 4 Theorem 24).
+// Grid: dim3(n_kv_heads, 1, 1), Block: 32 threads (1 warp per KV head)
+template<int KV_DTYPE>
+__global__ void k_krt_kv_compact_accepted_slots(
+    KrtLayerKvDesc                kv,
+    const int32_t* __restrict__   block_table,
+    int                           prefix_len,
+    const int32_t* __restrict__   src_nodes, // [n_acc] accepted tree node indices (ascending, src_nodes[k] >= k)
+    int                           n_acc,
+    int                           n_kv_heads,
+    int                           head_dim,
+    int                           ring_cap
+) {
+    const int kvh  = blockIdx.x;
+    const int lane = threadIdx.x;
+    if (kvh >= n_kv_heads) return;
+
+    for (int k = 0; k < n_acc; ++k) {
+        const int node = src_nodes[k];
+        if (node == k) continue;
+        int src_pos = prefix_len + node;
+        int dst_pos = prefix_len + k;
+        if (ring_cap > 0) {
+            src_pos %= ring_cap;
+            dst_pos %= ring_cap;
+        }
+        const int s_lp = src_pos / KRT_PAGE_SIZE;
+        const int s_sl = src_pos - s_lp * KRT_PAGE_SIZE;
+        const int d_lp = dst_pos / KRT_PAGE_SIZE;
+        const int d_sl = dst_pos - d_lp * KRT_PAGE_SIZE;
+        const int s_pp = __ldg(&block_table[s_lp]);
+        const int d_pp = __ldg(&block_table[d_lp]);
+        const size_t s_idx = ((size_t)s_pp * (size_t)n_kv_heads + (size_t)kvh) * (size_t)KRT_PAGE_SIZE + (size_t)s_sl;
+        const size_t d_idx = ((size_t)d_pp * (size_t)n_kv_heads + (size_t)kvh) * (size_t)KRT_PAGE_SIZE + (size_t)d_sl;
+
+        if constexpr (KV_DTYPE == KRT_KV_BF16) {
+            const uint16_t* ks = reinterpret_cast<const uint16_t*>(kv.k_pool) + s_idx * head_dim;
+            uint16_t*       kd = reinterpret_cast<uint16_t*>(kv.k_pool)       + d_idx * head_dim;
+            const uint16_t* vs = reinterpret_cast<const uint16_t*>(kv.v_pool) + s_idx * head_dim;
+            uint16_t*       vd = reinterpret_cast<uint16_t*>(kv.v_pool)       + d_idx * head_dim;
+            for (int d = lane; d < head_dim; d += 32) { kd[d] = ks[d]; vd[d] = vs[d]; }
+        } else if constexpr (KV_DTYPE == KRT_KV_FP8_E4M3 || KV_DTYPE == KRT_KV_INT8) {
+            const uint8_t* ks = reinterpret_cast<const uint8_t*>(kv.k_pool) + s_idx * head_dim;
+            uint8_t*       kd = reinterpret_cast<uint8_t*>(kv.k_pool)       + d_idx * head_dim;
+            const uint8_t* vs = reinterpret_cast<const uint8_t*>(kv.v_pool) + s_idx * head_dim;
+            uint8_t*       vd = reinterpret_cast<uint8_t*>(kv.v_pool)       + d_idx * head_dim;
+            for (int d = lane; d < head_dim; d += 32) { kd[d] = ks[d]; vd[d] = vs[d]; }
+            if (lane == 0) {
+                kv.k_scales[d_idx] = kv.k_scales[s_idx];
+                kv.v_scales[d_idx] = kv.v_scales[s_idx];
+            }
+        } else {
+            const int half_d = head_dim >> 1;
+            const int sc_per_tok = (head_dim >> 5) * 2;
+            const uint8_t* ks = reinterpret_cast<const uint8_t*>(kv.k_pool) + s_idx * half_d;
+            uint8_t*       kd = reinterpret_cast<uint8_t*>(kv.k_pool)       + d_idx * half_d;
+            const uint8_t* vs = reinterpret_cast<const uint8_t*>(kv.v_pool) + s_idx * half_d;
+            uint8_t*       vd = reinterpret_cast<uint8_t*>(kv.v_pool)       + d_idx * half_d;
+            for (int d = lane; d < half_d; d += 32) { kd[d] = ks[d]; vd[d] = vs[d]; }
+            for (int g = lane; g < sc_per_tok; g += 32) {
+                kv.k_scales[d_idx * sc_per_tok + g] = kv.k_scales[s_idx * sc_per_tok + g];
+                kv.v_scales[d_idx * sc_per_tok + g] = kv.v_scales[s_idx * sc_per_tok + g];
+            }
+        }
+        __syncwarp();
+    }
+}
+
+static inline void krt_dispatch_kv_compact_accepted_slots(
+    KrtLayerKvDesc kv, const int32_t* block_table, int prefix_len,
+    const int32_t* src_nodes_gpu, int n_acc, int n_kv_heads, int head_dim, int ring_cap, cudaStream_t st
+) {
+    if (n_acc <= 1) return;
+    switch (kv.kv_dtype) {
+        case KRT_KV_BF16:     k_krt_kv_compact_accepted_slots<KRT_KV_BF16><<<n_kv_heads, 32, 0, st>>>(kv, block_table, prefix_len, src_nodes_gpu, n_acc, n_kv_heads, head_dim, ring_cap); break;
+        case KRT_KV_FP8_E4M3: k_krt_kv_compact_accepted_slots<KRT_KV_FP8_E4M3><<<n_kv_heads, 32, 0, st>>>(kv, block_table, prefix_len, src_nodes_gpu, n_acc, n_kv_heads, head_dim, ring_cap); break;
+        case KRT_KV_INT8:     k_krt_kv_compact_accepted_slots<KRT_KV_INT8><<<n_kv_heads, 32, 0, st>>>(kv, block_table, prefix_len, src_nodes_gpu, n_acc, n_kv_heads, head_dim, ring_cap); break;
+        default:              k_krt_kv_compact_accepted_slots<KRT_KV_Q4><<<n_kv_heads, 32, 0, st>>>(kv, block_table, prefix_len, src_nodes_gpu, n_acc, n_kv_heads, head_dim, ring_cap); break;
+    }
 }
